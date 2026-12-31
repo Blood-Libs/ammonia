@@ -1,0 +1,443 @@
+/// Custom [[Builder]] DOM scrubbing and public `Builder.clean*` entrypoints.
+namespace ammonia
+
+priv fn builder_attr_whitelisted(b: Builder, tag: str, attr_name: str, attr_val: str) -> bool {
+    if b.generic_attributes.contains_str(attr_name) {
+        return true
+    }
+    match b.generic_attribute_prefixes {
+        .Some(prefixes) => {
+            let ps: [str] = prefixes.items_view()
+            let i: u64 = 0u64
+            while i < ps.len() {
+                if attr_name.starts_with(ps[i]) {
+                    return true
+                }
+                i += 1u64
+            }
+        },
+        .None => (),
+    }
+    match b.tag_attributes.get_view_str(tag) {
+        .Some(ta) => {
+            if ta.contains_str(attr_name) {
+                return true
+            }
+        },
+        .None => (),
+    }
+    match b.tag_attribute_values.get_view_str(tag) {
+        .Some(attr_map) => {
+            match attr_map.get_view_str(attr_name) {
+                .Some(vals) => {
+                    let vs: [str] = vals.items_view()
+                    let j: u64 = 0u64
+                    while j < vs.len() {
+                        if std.text.eq_ignore_ascii_case(vs[j], attr_val) {
+                            return true
+                        }
+                        j += 1u64
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    false
+}
+
+priv fn builder_attr_allowed(b: Builder, ns: Namespace, tag: str, attr_name: str, attr_val: str) -> bool {
+    if !builder_attr_whitelisted(b, tag, attr_name, attr_val) {
+        return attr_name == "class" && b.allowed_classes.contains_str(tag)
+    }
+    if attr_name == "srcset" {
+        let srcs: Vec<ImageSource> = parse_srcset(attr_val)
+        let i: u64 = 0u64
+        while i < srcs.len() {
+            if !is_url_allowed(srcs[i].url, b.url_schemes, b.url_relative) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    if attr_name == "ping" {
+        let bs: [u8] = attr_val
+        let p: u64 = 0u64
+        while p < bs.len() {
+            while p < bs.len() && is_ascii_ws(bs[p]) { p += 1u64 }
+            if p >= bs.len() { break }
+            let s: u64 = p
+            while p < bs.len() && !is_ascii_ws(bs[p]) { p += 1u64 }
+            if !is_url_allowed(attr_val[s..p], b.url_schemes, b.url_relative) {
+                return false
+            }
+        }
+        return true
+    }
+    if is_url_attr(ns, tag, attr_name) {
+        return is_url_allowed(attr_val, b.url_schemes, b.url_relative)
+    }
+    true
+}
+
+priv fn rewrite_srcset_value(b: Builder, raw: str) -> Option<str> {
+    let srcs: Vec<ImageSource> = parse_srcset(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < srcs.len() {
+        let u: str = if is_url_relative(srcs[i].url) {
+            match b.url_relative.evaluate(srcs[i].url) {
+                .Some(rw) => move rw,
+                .None => return .None,
+            }
+        } else {
+            srcs[i].url.clone()
+        }
+        if !out.is_empty() {
+            out.push_str(", ")
+        }
+        out.push_str(u)
+        match srcs[i].width {
+            .Some(w) => {
+                out.push_byte(0x20u8)
+                out.push_u64(w)
+                out.push_byte(0x77u8)
+            },
+            .None => (),
+        }
+        match srcs[i].density {
+            .Some(d) => {
+                out.push_byte(0x20u8)
+                out.push_str(d)
+                out.push_byte(0x78u8)
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn rewrite_ping_value(b: Builder, raw: str) -> Option<str> {
+    let bs: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    let p: u64 = 0u64
+    while p < bs.len() {
+        while p < bs.len() && is_ascii_ws(bs[p]) { p += 1u64 }
+        if p >= bs.len() { break }
+        let s: u64 = p
+        while p < bs.len() && !is_ascii_ws(bs[p]) { p += 1u64 }
+        let tok: str = raw[s..p].clone()
+        let u: str = if is_url_relative(tok) {
+            match b.url_relative.evaluate(tok) {
+                .Some(rw) => move rw,
+                .None => return .None,
+            }
+        } else {
+            move tok
+        }
+        if !out.is_empty() {
+            out.push_byte(0x20u8)
+        }
+        out.push_str(u)
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn filter_classes_value(allowed: Set<str>, raw: str) -> str {
+    let bs: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    let p: u64 = 0u64
+    while p < bs.len() {
+        while p < bs.len() && is_ascii_ws(bs[p]) { p += 1u64 }
+        if p >= bs.len() { break }
+        let s: u64 = p
+        while p < bs.len() && !is_ascii_ws(bs[p]) { p += 1u64 }
+        if allowed.contains_bytes(bs[s..p]) {
+            if !out.is_empty() {
+                out.push_byte(0x20u8)
+            }
+            out.push_bytes(bs[s..p])
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn swap_remove_attr(mut attrs: Vec<Attr>, idx: u64) {
+    let last_idx: u64 = attrs.len() - 1u64
+    if idx != last_idx {
+        let last_name: str = attrs[last_idx].name.clone()
+        let last_val: str = attrs[last_idx].value.clone()
+        attrs[idx].name = move last_name
+        attrs[idx].value = move last_val
+    }
+    let _ = attrs.pop() catch { NotFound => Attr { name: "", value: "" } }
+}
+
+priv fn adjust_builder_attrs(b: Builder, mut dom: Dom, node: u32) {
+    let ni: u64 = node.to_u64()
+    if !(dom.nodes[ni].kind is .Element) {
+        return
+    }
+    let ns: Namespace = dom.nodes[ni].ns
+    let tag: str = dom.nodes[ni].tag.clone()
+
+    // Forced tag attribute values
+    match b.set_tag_attribute_values.get_view_str(tag) {
+        .Some(set_map) => {
+            let ks: [str] = set_map.keys_view()
+            let ki: u64 = 0u64
+            while ki < ks.len() {
+                let sname: view str = ks[ki]
+                let sval: str = set_map.get_cloned_str(sname) ?? ""
+                let found: bool = false
+                let ai: u64 = 0u64
+                while ai < dom.nodes[ni].attrs.len() {
+                    if dom.nodes[ni].attrs[ai].name == sname {
+                        dom.nodes[ni].attrs[ai].value = sval.clone()
+                        found = true
+                        break
+                    }
+                    ai += 1u64
+                }
+                if !found {
+                    dom.nodes[ni].attrs.push(Attr { name: sname.to_owned(), value: move sval })
+                }
+                ki += 1u64
+            }
+        },
+        .None => (),
+    }
+
+    // Link rel injection on <a>
+    match b.link_rel {
+        .Some(rel) => {
+            if tag == "a" {
+                dom.nodes[ni].attrs.push(Attr { name: "rel", value: rel.clone() })
+            }
+        },
+        .None => (),
+    }
+
+    // ID prefixing
+    match b.id_prefix {
+        .Some(prefix) => {
+            let ai: u64 = 0u64
+            while ai < dom.nodes[ni].attrs.len() {
+                if dom.nodes[ni].attrs[ai].name == "id" && !dom.nodes[ni].attrs[ai].value.starts_with(prefix) {
+                    let nv: str = prefix.clone()
+                    nv.push(dom.nodes[ni].attrs[ai].value)
+                    dom.nodes[ni].attrs[ai].value = move nv
+                }
+                ai += 1u64
+            }
+        },
+        .None => (),
+    }
+
+    // Relative URL rewriting for srcset, ping, and URL attributes
+    if !(b.url_relative is .PassThrough) {
+        let drop_idxs: Vec<u64> = Vec.new<u64>()
+        let ai: u64 = 0u64
+        while ai < dom.nodes[ni].attrs.len() {
+            let aname: str = dom.nodes[ni].attrs[ai].name.clone()
+            let aval: str = dom.nodes[ni].attrs[ai].value.clone()
+            if aname == "srcset" {
+                match rewrite_srcset_value(b, aval) {
+                    .Some(rw) => { dom.nodes[ni].attrs[ai].value = move rw },
+                    .None => drop_idxs.push(ai),
+                }
+            } else if aname == "ping" {
+                match rewrite_ping_value(b, aval) {
+                    .Some(rw) => { dom.nodes[ni].attrs[ai].value = move rw },
+                    .None => drop_idxs.push(ai),
+                }
+            } else if is_url_attr(ns, tag, aname) && is_url_relative(aval) {
+                match b.url_relative.evaluate(aval) {
+                    .Some(rw) => { dom.nodes[ni].attrs[ai].value = move rw },
+                    .None => drop_idxs.push(ai),
+                }
+            }
+            ai += 1u64
+        }
+        let di: u64 = drop_idxs.len()
+        while di > 0u64 {
+            di -= 1u64
+            swap_remove_attr(mut dom.nodes[ni].attrs, drop_idxs[di])
+        }
+    }
+
+    // Inline style filtering
+    match b.style_properties {
+        .Some(props) => {
+            let ai: u64 = 0u64
+            while ai < dom.nodes[ni].attrs.len() {
+                if dom.nodes[ni].attrs[ai].name == "style" {
+                    let filtered: str = filter_style_attribute(
+                        dom.nodes[ni].attrs[ai].value,
+                        props,
+                        b.url_relative,
+                        b.url_schemes,
+                    )
+                    dom.nodes[ni].attrs[ai].value = move filtered
+                }
+                ai += 1u64
+            }
+        },
+        .None => (),
+    }
+
+    // Allowed classes filtering (retains class="" if all tokens filtered out)
+    match b.allowed_classes.get_view_str(tag) {
+        .Some(allowed) => {
+            let ai: u64 = 0u64
+            while ai < dom.nodes[ni].attrs.len() {
+                if dom.nodes[ni].attrs[ai].name == "class" {
+                    let filtered: str = filter_classes_value(allowed, dom.nodes[ni].attrs[ai].value)
+                    dom.nodes[ni].attrs[ai].value = move filtered
+                }
+                ai += 1u64
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn scrub_child_builder(b: Builder, mut dom: Dom, node: u32) -> bool {
+    let ni: u64 = node.to_u64()
+    match dom.nodes[ni].kind {
+        .Text => true,
+        .Comment => !b.strip_comments,
+        .Doctype | .Root => false,
+        .Element => {
+            if !b.tags.contains_str(dom.nodes[ni].tag) {
+                return false
+            }
+            let ns: Namespace = dom.nodes[ni].ns
+            let tag: str = dom.nodes[ni].tag.clone()
+            let len: u64 = dom.nodes[ni].attrs.len()
+            let all_keep: bool = true
+            let i: u64 = 0u64
+            while i < len {
+                if !builder_attr_allowed(b, ns, tag, dom.nodes[ni].attrs[i].name, dom.nodes[ni].attrs[i].value) {
+                    all_keep = false
+                    break
+                }
+                i += 1u64
+            }
+            if !all_keep {
+                let kept: Vec<Attr> = Vec.with_capacity<Attr>(len)
+                let old: Vec<Attr> = std.mem.replace(mut dom.nodes[ni].attrs, Vec.new<Attr>())
+                let j: u64 = 0u64
+                while j < old.len() {
+                    if builder_attr_allowed(b, ns, tag, old[j].name, old[j].value) {
+                        kept.push(Attr { name: old[j].name.clone(), value: old[j].value.clone() })
+                    }
+                    j += 1u64
+                }
+                dom.nodes[ni].attrs = move kept
+            }
+            if is_svg_animation_tag_name(ns, tag) {
+                return false
+            }
+            true
+        },
+    }
+}
+
+/// Scrubs `dom` in place according to custom [[Builder]] policy.
+pub fn scrub_dom_builder(b: Builder, mut dom: Dom) {
+    let stack: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    dom.detach_children_rev(0u32, mut stack)
+
+    while !stack.is_empty() {
+        let node: u32 = match try stack.pop() {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        let ni: u64 = node.to_u64()
+        if (dom.nodes[ni].kind is .Element) && (dom.nodes[ni].ns is .Html)
+            && dom.nodes[ni].tag == "selectedcontent" && is_within_html_tag(dom, node, "select")
+        {
+            dom.clear_children(node)
+        }
+        let parent: u32 = dom.nodes[ni].parent
+        dom.nodes[ni].parent = NO_NODE
+
+        let pass: bool = scrub_child_builder(b, mut dom, node)
+        adjust_builder_attrs(b, mut dom, node)
+        let drop_subtree: bool = ((dom.nodes[ni].kind is .Element) && b.clean_content_tags.contains_str(dom.nodes[ni].tag))
+            || !check_expected_namespace(dom, parent, node)
+        if drop_subtree {
+            continue
+        }
+        if pass {
+            dom.append_child(parent, node)
+        } else {
+            dom.reparent_children(node, parent)
+        }
+        dom.detach_children_rev(node, mut stack)
+    }
+}
+
+/// Validates `b` and sanitizes `src` into `out`, returning [[ConfigError]] on invalid config.
+pub fn Builder.try_clean_into(b: Builder, src: str, mut out: std.bytes.Bytes) fails { ConfigError } {
+    b.validate()?
+    let bs: [u8] = src
+    if is_plain_text_fast(bs) {
+        out.push_bytes(bs)
+        return
+    }
+    let dom: Dom = parse_fragment_html(src)
+    scrub_dom_builder(b, mut dom)
+    serialize_dom_into(dom, mut out)
+}
+
+/// Sanitizes `src` using `b` directly into `out` (traps on invalid [[Builder]] config).
+pub fn Builder.clean_into(b: Builder, src: str, mut out: std.bytes.Bytes) {
+    let ok: bool = match try b.validate() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    assert ok
+    let bs: [u8] = src
+    if is_plain_text_fast(bs) {
+        out.push_bytes(bs)
+        return
+    }
+    let dom: Dom = parse_fragment_html(src)
+    scrub_dom_builder(b, mut dom)
+    serialize_dom_into(dom, mut out)
+}
+
+/// Sanitizes `src` using `b` and returns a [[Document]] (traps on invalid config).
+pub fn Builder.clean(b: Builder, src: str) -> Document {
+    let ok: bool = match try b.validate() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    assert ok
+    let dom: Dom = parse_fragment_html(src)
+    scrub_dom_builder(b, mut dom)
+    Document { dom: move dom }
+}
+
+/// Sanitizes `src` using `b` and returns the HTML string (traps on invalid config).
+pub fn Builder.clean_str(b: Builder, src: str) -> str {
+    let ok: bool = match try b.validate() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    assert ok
+    let bs: [u8] = src
+    if is_plain_text_fast(bs) {
+        return src.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    let dom: Dom = parse_fragment_html(src)
+    scrub_dom_builder(b, mut dom)
+    serialize_dom_into(dom, mut out)
+    out.into_str_lossy()
+}

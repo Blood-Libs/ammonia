@@ -1,0 +1,350 @@
+/// Configuration mutators, accessors, and consistency validation for [[Builder]].
+namespace ammonia
+
+// ---------------------------------------------------------------------------
+// Tag Configuration
+// ---------------------------------------------------------------------------
+
+pub fn Builder.set_tags(mut b: Builder, move value: Set<str>) {
+    b.tags = move value
+}
+
+pub fn Builder.add_tags(mut b: Builder, items: [str]) {
+    let i: u64 = 0u64
+    while i < items.len() {
+        let _ = b.tags.insert(items[i].clone())
+        i += 1u64
+    }
+}
+
+pub fn Builder.rm_tags(mut b: Builder, items: [str]) {
+    let i: u64 = 0u64
+    while i < items.len() {
+        let _ = b.tags.remove(items[i])
+        i += 1u64
+    }
+}
+
+pub fn Builder.clone_tags(b: Builder) -> Set<str> {
+    let out: Set<str> = Set.with_capacity<str>(b.tags.len())
+    let xs: [str] = b.tags.items_view()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let _ = out.insert(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Clean-Content Tags
+// ---------------------------------------------------------------------------
+
+pub fn Builder.set_clean_content_tags(mut b: Builder, move value: Set<str>) {
+    b.clean_content_tags = move value
+}
+
+pub fn Builder.add_clean_content_tags(mut b: Builder, items: [str]) {
+    let i: u64 = 0u64
+    while i < items.len() {
+        let _ = b.clean_content_tags.insert(items[i].clone())
+        i += 1u64
+    }
+}
+
+pub fn Builder.rm_clean_content_tags(mut b: Builder, items: [str]) {
+    let i: u64 = 0u64
+    while i < items.len() {
+        let _ = b.clean_content_tags.remove(items[i])
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tag Attributes & Tag Attribute Values
+// ---------------------------------------------------------------------------
+
+pub fn Builder.set_tag_attributes(mut b: Builder, move value: Map<str, Set<str>>) {
+    b.tag_attributes = move value
+}
+
+pub fn Builder.add_tag_attributes(mut b: Builder, tag: str, attrs: [str]) {
+    if !b.tag_attributes.contains_str(tag) {
+        b.tag_attributes.insert(tag.clone(), Set.with_capacity<str>(attrs.len()))
+    }
+    let _ = b.tag_attributes.modify(tag, { mut set =>
+        let i: u64 = 0u64
+        while i < attrs.len() {
+            let _ = set.insert(attrs[i].clone())
+            i += 1u64
+        }
+    })
+}
+
+pub fn Builder.rm_tag_attributes(mut b: Builder, tag: str, attrs: [str]) {
+    let _ = b.tag_attributes.modify(tag, { mut set =>
+        let i: u64 = 0u64
+        while i < attrs.len() {
+            let _ = set.remove(attrs[i])
+            i += 1u64
+        }
+    })
+}
+
+pub fn Builder.add_tag_attribute_values(mut b: Builder, tag: str, attr: str, vals: [str]) {
+    if !b.tag_attribute_values.contains_str(tag) {
+        b.tag_attribute_values.insert(tag.clone(), Map.new<str, Set<str>>())
+    }
+    let _ = b.tag_attribute_values.modify(tag, { mut inner =>
+        if !inner.contains_str(attr) {
+            inner.insert(attr.clone(), Set.with_capacity<str>(vals.len()))
+        }
+        let _ = inner.modify(attr, { mut set =>
+            let i: u64 = 0u64
+            while i < vals.len() {
+                let _ = set.insert(vals[i].clone())
+                i += 1u64
+            }
+        })
+    })
+}
+
+pub fn Builder.rm_tag_attribute_values(mut b: Builder, tag: str, attr: str, vals: [str]) {
+    let _ = b.tag_attribute_values.modify(tag, { mut inner =>
+        let _ = inner.modify(attr, { mut set =>
+            let i: u64 = 0u64
+            while i < vals.len() {
+                let _ = set.remove(vals[i])
+                i += 1u64
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Forced Tag Attribute Values
+// ---------------------------------------------------------------------------
+
+pub fn Builder.set_tag_attribute_value(mut b: Builder, tag: str, attr: str, value: str) {
+    if !b.set_tag_attribute_values.contains_str(tag) {
+        b.set_tag_attribute_values.insert(tag.clone(), Map.new<str, str>())
+    }
+    let _ = b.set_tag_attribute_values.modify(tag, { mut inner =>
+        inner.insert(attr.clone(), value.clone())
+    })
+}
+
+pub fn Builder.rm_set_tag_attribute_value(mut b: Builder, tag: str, attr: str) {
+    let _ = b.set_tag_attribute_values.modify(tag, { mut inner =>
+        let _ = inner.remove(attr)
+    })
+}
+
+pub fn Builder.get_set_tag_attribute_value(b: Builder, tag: str, attr: str) -> Option<str> {
+    match b.set_tag_attribute_values.get_view_str(tag) {
+        .Some(inner) => inner.get_cloned_str(attr),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Attributes & Prefixes
+// ---------------------------------------------------------------------------
+
+pub fn Builder.set_generic_attributes(mut b: Builder, move value: Set<str>) {
+    b.generic_attributes = move value
+}
+
+pub fn Builder.add_generic_attributes(mut b: Builder, attrs: [str]) {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let _ = b.generic_attributes.insert(attrs[i].clone())
+        i += 1u64
+    }
+}
+
+pub fn Builder.rm_generic_attributes(mut b: Builder, attrs: [str]) {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let _ = b.generic_attributes.remove(attrs[i])
+        i += 1u64
+    }
+}
+
+pub fn Builder.set_generic_attribute_prefixes(mut b: Builder, move value: Set<str>) {
+    b.generic_attribute_prefixes = .Some(move value)
+}
+
+pub fn Builder.add_generic_attribute_prefixes(mut b: Builder, prefixes: [str]) {
+    let set: Set<str> = match std.mem.replace(mut b.generic_attribute_prefixes, .None) {
+        .Some(existing) => move existing,
+        .None => Set.with_capacity<str>(prefixes.len()),
+    }
+    let i: u64 = 0u64
+    while i < prefixes.len() {
+        let _ = set.insert(prefixes[i].clone())
+        i += 1u64
+    }
+    b.generic_attribute_prefixes = .Some(move set)
+}
+
+pub fn Builder.rm_generic_attribute_prefixes(mut b: Builder, prefixes: [str]) {
+    let cur: Option<Set<str>> = std.mem.replace(mut b.generic_attribute_prefixes, .None)
+    match cur {
+        .Some(existing) => {
+            let set: Set<str> = move existing
+            let i: u64 = 0u64
+            while i < prefixes.len() {
+                let _ = set.remove(prefixes[i])
+                i += 1u64
+            }
+            if !set.is_empty() {
+                b.generic_attribute_prefixes = .Some(move set)
+            }
+        },
+        .None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL Schemes, Relative Policy, Rel, Classes, Comments, ID Prefix, Style
+// ---------------------------------------------------------------------------
+
+pub fn Builder.set_url_schemes(mut b: Builder, move value: Set<str>) {
+    b.url_schemes = move value
+}
+
+pub fn Builder.add_url_schemes(mut b: Builder, schemes: [str]) {
+    let i: u64 = 0u64
+    while i < schemes.len() {
+        let _ = b.url_schemes.insert(schemes[i].clone())
+        i += 1u64
+    }
+}
+
+pub fn Builder.rm_url_schemes(mut b: Builder, schemes: [str]) {
+    let i: u64 = 0u64
+    while i < schemes.len() {
+        let _ = b.url_schemes.remove(schemes[i])
+        i += 1u64
+    }
+}
+
+pub fn Builder.set_url_relative(mut b: Builder, move value: UrlRelative) {
+    b.url_relative = move value
+}
+
+pub fn Builder.is_url_relative_deny(b: Builder) -> bool {
+    b.url_relative is .Deny
+}
+
+pub fn Builder.is_url_relative_pass_through(b: Builder) -> bool {
+    b.url_relative is .PassThrough
+}
+
+pub fn Builder.set_link_rel(mut b: Builder, move value: Option<str>) {
+    b.link_rel = move value
+}
+
+pub fn Builder.get_link_rel(b: Builder) -> Option<str> {
+    match b.link_rel {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Builder.add_allowed_classes(mut b: Builder, tag: str, classes: [str]) {
+    if !b.allowed_classes.contains_str(tag) {
+        b.allowed_classes.insert(tag.clone(), Set.with_capacity<str>(classes.len()))
+    }
+    let _ = b.allowed_classes.modify(tag, { mut set =>
+        let i: u64 = 0u64
+        while i < classes.len() {
+            let _ = set.insert(classes[i].clone())
+            i += 1u64
+        }
+    })
+}
+
+pub fn Builder.rm_allowed_classes(mut b: Builder, tag: str, classes: [str]) {
+    let _ = b.allowed_classes.modify(tag, { mut set =>
+        let i: u64 = 0u64
+        while i < classes.len() {
+            let _ = set.remove(classes[i])
+            i += 1u64
+        }
+    })
+}
+
+pub fn Builder.set_strip_comments(mut b: Builder, value: bool) {
+    b.strip_comments = value
+}
+
+pub fn Builder.will_strip_comments(b: Builder) -> bool {
+    b.strip_comments
+}
+
+pub fn Builder.set_id_prefix(mut b: Builder, move value: Option<str>) {
+    b.id_prefix = move value
+}
+
+pub fn Builder.filter_style_properties(mut b: Builder, props: [str]) {
+    let s: Set<str> = Set.with_capacity<str>(props.len())
+    let i: u64 = 0u64
+    while i < props.len() {
+        let _ = s.insert(props[i].clone())
+        i += 1u64
+    }
+    b.style_properties = .Some(move s)
+}
+
+// ---------------------------------------------------------------------------
+// Configuration Consistency Checks
+// ---------------------------------------------------------------------------
+
+/// Verifies all `ammonia 4.2.8` invariants on [[Builder]].
+pub fn Builder.validate(b: Builder) fails { ConfigError } {
+    if b.link_rel.is_some() {
+        if b.generic_attributes.contains_str("rel") {
+            fail .ConflictingLinkRel
+        }
+        match b.tag_attributes.get_view_str("a") {
+            .Some(a_attrs) => {
+                if a_attrs.contains_str("rel") {
+                    fail .ConflictingLinkRel
+                }
+            },
+            .None => (),
+        }
+    }
+    if !b.allowed_classes.is_empty() {
+        if b.generic_attributes.contains_str("class") {
+            fail .ConflictingAllowedClass
+        }
+        let keys: [str] = b.allowed_classes.keys_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            match b.tag_attributes.get_view_str(keys[i]) {
+                .Some(ta) => {
+                    if ta.contains_str("class") {
+                        fail .ConflictingAllowedClass
+                    }
+                },
+                .None => (),
+            }
+            i += 1u64
+        }
+    }
+    let cc: [str] = b.clean_content_tags.items_view()
+    let ci: u64 = 0u64
+    while ci < cc.len() {
+        let t: view str = cc[ci]
+        if b.tags.contains_str(t) || b.tag_attributes.contains_str(t) {
+            fail .CleanContentOverlap
+        }
+        ci += 1u64
+    }
+    if b.tags.contains_str("style") && b.style_properties.is_some() {
+        fail .StyleTagWithStyleFilter
+    }
+}

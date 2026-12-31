@@ -1,0 +1,186 @@
+/// Byte-oriented HTML fragment lexer supporting text, tags, attributes, comments,
+/// doctypes, and raw/rcdata/script/plaintext body modes.
+namespace ammonia
+
+/// Lexer scanning mode controlled by the tree builder after opening special tags.
+@derive(Copy, Eq)
+pub enum ScanMode {
+    Normal,
+    RawText,
+    RcData,
+    Script,
+    PlainText,
+}
+
+/// Token emitted by [[HtmlLexer]].
+pub enum Token {
+    Text(str),
+    StartTag { name: str, attrs: Vec<Attr>, self_closing: bool },
+    EndTag(str),
+    Comment(str),
+    Doctype,
+    Eof,
+}
+
+/// Cursor state over an input UTF-8 byte buffer.
+pub struct HtmlLexer {
+    pub pos: u64,
+    pub mode: ScanMode,
+    pub end_tag: str,
+    pub in_foreign: bool,
+}
+
+pub fn HtmlLexer.new() -> HtmlLexer {
+    HtmlLexer { pos: 0u64, mode: .Normal, end_tag: "", in_foreign: false }
+}
+
+priv fn push_lower_ascii_bytes(bs: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bs[i]
+        if b == 0u8 {
+            let _ = out.push_scalar(0xFFFDu32)
+        } else {
+            out.push_byte(ascii_lower_byte(b))
+        }
+        i += 1u64
+    }
+}
+
+priv fn has_attr_name(attrs: Vec<Attr>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn matches_ascii_ci_at(bs: [u8], at: u64, lit_lower: str) -> bool {
+    let lb: [u8] = lit_lower
+    if at + lb.len() > bs.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lb.len() {
+        if ascii_lower_byte(bs[at + i]) != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_tag_delim(b: u8) -> bool {
+    is_ascii_ws(b) || b == 0x2Fu8 || b == 0x3Eu8
+}
+
+priv fn scan_comment(bs: [u8], start: u64) -> (str, u64) {
+    let n: u64 = bs.len()
+    let p: u64 = start
+    if p < n && bs[p] == 0x3Eu8 {
+        return ("", p + 1u64)
+    }
+    if p + 1u64 < n && bs[p] == 0x2Du8 && bs[p + 1u64] == 0x3Eu8 {
+        return ("", p + 2u64)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p < n {
+        if bs[p] == 0x2Du8 && p + 1u64 < n && bs[p + 1u64] == 0x2Du8 {
+            if p + 2u64 < n && bs[p + 2u64] == 0x3Eu8 {
+                return (buf.into_str_lossy(), p + 3u64)
+            }
+            if p + 3u64 < n && bs[p + 2u64] == 0x21u8 && bs[p + 3u64] == 0x3Eu8 {
+                return (buf.into_str_lossy(), p + 4u64)
+            }
+        }
+        let b: u8 = bs[p]
+        if b == 0u8 {
+            let _ = buf.push_scalar(0xFFFDu32)
+            p += 1u64
+        } else if b == 0x0Du8 {
+            buf.push_byte(0x0Au8)
+            p += if p + 1u64 < n && bs[p + 1u64] == 0x0Au8 { 2u64 } else { 1u64 }
+        } else {
+            buf.push_byte(b)
+            p += 1u64
+        }
+    }
+    (buf.into_str_lossy(), p)
+}
+
+priv fn scan_bogus_comment(bs: [u8], start: u64) -> (str, u64) {
+    let n: u64 = bs.len()
+    let p: u64 = start
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p < n {
+        let b: u8 = bs[p]
+        if b == 0x3Eu8 {
+            return (buf.into_str_lossy(), p + 1u64)
+        }
+        if b == 0u8 {
+            let _ = buf.push_scalar(0xFFFDu32)
+            p += 1u64
+        } else if b == 0x0Du8 {
+            buf.push_byte(0x0Au8)
+            p += if p + 1u64 < n && bs[p + 1u64] == 0x0Au8 { 2u64 } else { 1u64 }
+        } else {
+            buf.push_byte(b)
+            p += 1u64
+        }
+    }
+    (buf.into_str_lossy(), p)
+}
+
+priv fn scan_attr_value(bs: [u8], start: u64) -> (str, u64) {
+    let n: u64 = bs.len()
+    let p: u64 = start
+    while p < n && is_ascii_ws(bs[p]) {
+        p += 1u64
+    }
+    if p >= n {
+        return ("", p)
+    }
+    let q: u8 = bs[p]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if q == 0x22u8 || q == 0x27u8 {
+        p += 1u64
+        while p < n {
+            let b: u8 = bs[p]
+            if b == q {
+                return (buf.into_str_lossy(), p + 1u64)
+            }
+            if b == 0x26u8 {
+                p = decode_char_ref(bs, p, true, mut buf)
+            } else if b == 0u8 {
+                let _ = buf.push_scalar(0xFFFDu32)
+                p += 1u64
+            } else if b == 0x0Du8 {
+                buf.push_byte(0x0Au8)
+                p += if p + 1u64 < n && bs[p + 1u64] == 0x0Au8 { 2u64 } else { 1u64 }
+            } else {
+                buf.push_byte(b)
+                p += 1u64
+            }
+        }
+        return (buf.into_str_lossy(), p)
+    }
+    while p < n {
+        let b: u8 = bs[p]
+        if is_ascii_ws(b) || b == 0x3Eu8 {
+            break
+        }
+        if b == 0x26u8 {
+            p = decode_char_ref(bs, p, true, mut buf)
+        } else if b == 0u8 {
+            let _ = buf.push_scalar(0xFFFDu32)
+            p += 1u64
+        } else {
+            buf.push_byte(b)
+            p += 1u64
+        }
+    }
+    (buf.into_str_lossy(), p)
+}

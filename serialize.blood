@@ -1,0 +1,343 @@
+/// HTML5 DOM serializer, `Document`, `clean_text`, `is_html`, and SIMD plain-text check.
+namespace ammonia
+
+/// Sanitized HTML fragment ready for serialization.
+pub struct Document {
+    pub dom: Dom,
+}
+
+/// Serializes this [[Document]] into an owned UTF-8 HTML string.
+pub fn Document.to_str(doc: Document) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(doc.dom.nodes.len() * 16u64)
+    serialize_dom_into(doc.dom, mut out)
+    out.into_str_lossy()
+}
+
+/// Appends the serialized HTML of this [[Document]] into `out`.
+pub fn Document.write_into(doc: Document, mut out: std.bytes.Bytes) {
+    serialize_dom_into(doc.dom, mut out)
+}
+
+/// Escapes text-node bytes (`&`, `<`, `>`, and U+00A0 NBSP) using SIMD `u8x32`.
+pub fn write_escaped_text(bs: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    let p: u64 = 0u64
+    while p < n {
+        let stop: u64 = scan_first_text_escape(bs, p)
+        if stop > p {
+            out.push_bytes(bs[p..stop])
+            p = stop
+        }
+        if p >= n {
+            break
+        }
+        let b: u8 = bs[p]
+        if b == 0x26u8 {
+            out.push_str("&amp;")
+            p += 1u64
+        } else if b == 0x3Cu8 {
+            out.push_str("&lt;")
+            p += 1u64
+        } else if b == 0x3Eu8 {
+            out.push_str("&gt;")
+            p += 1u64
+        } else if b == 0xC2u8 && p + 1u64 < n && bs[p + 1u64] == 0xA0u8 {
+            out.push_str("&nbsp;")
+            p += 2u64
+        } else {
+            out.push_byte(b)
+            p += 1u64
+        }
+    }
+}
+
+/// Escapes double-quoted attribute value bytes (`&`, `"`, and U+00A0 NBSP) using SIMD.
+pub fn write_escaped_attr(bs: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = bs.len()
+    let p: u64 = 0u64
+    while p < n {
+        let stop: u64 = scan_first_attr_escape(bs, p)
+        if stop > p {
+            out.push_bytes(bs[p..stop])
+            p = stop
+        }
+        if p >= n {
+            break
+        }
+        let b: u8 = bs[p]
+        if b == 0x26u8 {
+            out.push_str("&amp;")
+            p += 1u64
+        } else if b == 0x22u8 {
+            out.push_str("&quot;")
+            p += 1u64
+        } else if b == 0xC2u8 && p + 1u64 < n && bs[p + 1u64] == 0xA0u8 {
+            out.push_str("&nbsp;")
+            p += 2u64
+        } else {
+            out.push_byte(b)
+            p += 1u64
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SerFrame {
+    node: u32,
+    closing: bool,
+    raw_text: bool,
+}
+
+/// Iteratively serializes the children of root node `0` in `dom` into `out`.
+pub fn serialize_dom_into(dom: Dom, mut out: std.bytes.Bytes) {
+    let stack: Vec<SerFrame> = Vec.with_capacity<SerFrame>(32u64)
+    let cur: u32 = dom.nodes[0u64].last_child
+    while cur != NO_NODE {
+        stack.push(SerFrame { node: cur, closing: false, raw_text: false })
+        cur = dom.nodes[cur.to_u64()].prev_sibling
+    }
+
+    while !stack.is_empty() {
+        let frame: SerFrame = match try stack.pop() {
+            .Ok(f) => f,
+            .Err(_) => break,
+        }
+        let ni: u64 = frame.node.to_u64()
+        if frame.closing {
+            out.push_str("</")
+            out.push_str(dom.nodes[ni].tag)
+            out.push_byte(0x3Eu8)
+            continue
+        }
+        match dom.nodes[ni].kind {
+            .Text => {
+                let tbs: [u8] = dom.nodes[ni].text
+                if frame.raw_text {
+                    out.push_bytes(tbs)
+                } else {
+                    write_escaped_text(tbs, mut out)
+                }
+            },
+            .Comment => {
+                out.push_str("<!--")
+                out.push_str(dom.nodes[ni].text)
+                out.push_str("-->")
+            },
+            .Element => {
+                out.push_byte(0x3Cu8)
+                out.push_str(dom.nodes[ni].tag)
+                let ai: u64 = 0u64
+                while ai < dom.nodes[ni].attrs.len() {
+                    out.push_byte(0x20u8)
+                    out.push_str(dom.nodes[ni].attrs[ai].name)
+                    out.push_str("=\"")
+                    let vbs: [u8] = dom.nodes[ni].attrs[ai].value
+                    write_escaped_attr(vbs, mut out)
+                    out.push_byte(0x22u8)
+                    ai += 1u64
+                }
+                out.push_byte(0x3Eu8)
+                let is_void: bool = (dom.nodes[ni].ns is .Html) && is_void_element(dom.nodes[ni].tag)
+                if !is_void {
+                    let child_raw: bool = (dom.nodes[ni].ns is .Html) && is_raw_serialize_element(dom.nodes[ni].tag)
+                    stack.push(SerFrame { node: frame.node, closing: true, raw_text: false })
+                    let ch: u32 = dom.nodes[ni].last_child
+                    while ch != NO_NODE {
+                        stack.push(SerFrame { node: ch, closing: false, raw_text: child_raw })
+                        ch = dom.nodes[ch.to_u64()].prev_sibling
+                    }
+                }
+            },
+            .Root | .Doctype => (),
+        }
+    }
+}
+
+/// Checks via SIMD `u8x32` whether `bs` requires zero HTML parsing, normalization,
+/// or escaping (no `<`, `>`, `&`, `\0`, `\r`, or U+00A0 NBSP). Zero heap allocations!
+@inline
+pub fn is_plain_text_fast(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    let p: u64 = 0u64
+    while p < n {
+        let stop: u64 = scan_first_plain_stop(bs, p)
+        if stop >= n {
+            return true
+        }
+        if bs[stop] == 0xC2u8 && (stop + 1u64 >= n || bs[stop + 1u64] != 0xA0u8) {
+            p = stop + 1u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Strict HTML-text escaper matching `ammonia::clean_text` (all 14 HTML-sensitive bytes),
+/// writing into caller-provided `out` with **zero heap allocations** when `out` has capacity.
+pub fn clean_text_into(src: str, mut out: std.bytes.Bytes) {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        match b {
+            0x3Cu8 => out.push_str("&lt;"),
+            0x3Eu8 => out.push_str("&gt;"),
+            0x22u8 => out.push_str("&quot;"),
+            0x27u8 => out.push_str("&apos;"),
+            0x60u8 => out.push_str("&grave;"),
+            0x2Fu8 => out.push_str("&#47;"),
+            0x26u8 => out.push_str("&amp;"),
+            0x3Du8 => out.push_str("&#61;"),
+            0x20u8 => out.push_str("&#32;"),
+            0x09u8 => out.push_str("&#9;"),
+            0x0Au8 => out.push_str("&#10;"),
+            0x0Cu8 => out.push_str("&#12;"),
+            0x0Du8 => out.push_str("&#13;"),
+            0x00u8 => out.push_str("&#65533;"),
+            _ => out.push_byte(b),
+        }
+        i += 1u64
+    }
+}
+
+/// Escapes arbitrary text so it cannot be interpreted as HTML markup (`ammonia::clean_text`).
+pub fn clean_text(src: str) -> str {
+    let cap: u64 = if src.len() < 4u64 { 4u64 } else { src.len() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    clean_text_into(src, mut out)
+    out.into_str_lossy()
+}
+
+/// Zero-allocation SIMD scan for `<` or `\0` used by [[is_html]].
+@inline
+priv fn scan_first_lt_or_nul(bs: [u8], from: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    let v_lt: simd<u8, 32> = std.simd.u8x32.splat(0x3Cu8)
+    let v_nul: simd<u8, 32> = std.simd.u8x32.splat(0x00u8)
+    while i + 32u64 <= n {
+        let c: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let mask: u32 = std.simd.boolx32.bitmask((c == v_lt) | (c == v_nul))
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x3Cu8 || b == 0x00u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn tag_closes_before_eof(bs: [u8], start: u64) -> bool {
+    let n: u64 = bs.len()
+    let p: u64 = start
+    while p < n && !is_tag_delim(bs[p]) {
+        p += 1u64
+    }
+    while p < n {
+        while p < n && is_ascii_ws(bs[p]) {
+            p += 1u64
+        }
+        if p >= n {
+            return false
+        }
+        let b: u8 = bs[p]
+        if b == 0x3Eu8 {
+            return true
+        }
+        if b == 0x2Fu8 {
+            p += 1u64
+            if p < n && bs[p] == 0x3Eu8 {
+                return true
+            }
+            continue
+        }
+        while p < n && !is_ascii_ws(bs[p]) && bs[p] != 0x3Du8 && bs[p] != 0x2Fu8 && bs[p] != 0x3Eu8 {
+            p += 1u64
+        }
+        while p < n && is_ascii_ws(bs[p]) {
+            p += 1u64
+        }
+        if p < n && bs[p] == 0x3Du8 {
+            p += 1u64
+            while p < n && is_ascii_ws(bs[p]) {
+                p += 1u64
+            }
+            if p >= n {
+                return false
+            }
+            let q: u8 = bs[p]
+            if q == 0x22u8 || q == 0x27u8 {
+                p += 1u64
+                while p < n && bs[p] != q {
+                    p += 1u64
+                }
+                if p >= n {
+                    return false
+                }
+                p += 1u64
+            } else {
+                while p < n && !is_ascii_ws(bs[p]) && bs[p] != 0x3Eu8 {
+                    p += 1u64
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `input` contains any HTML syntax (tag, comment, doctype, or NUL),
+/// matching `ammonia::is_html` with **zero heap allocations**.
+pub fn is_html(input: str) -> bool {
+    let bs: [u8] = input
+    let n: u64 = bs.len()
+    let p: u64 = 0u64
+    while p < n {
+        let idx: u64 = scan_first_lt_or_nul(bs, p)
+        if idx >= n {
+            return false
+        }
+        if bs[idx] == 0x00u8 {
+            return true
+        }
+        if idx + 1u64 >= n {
+            return false
+        }
+        let nb: u8 = bs[idx + 1u64]
+        if is_ascii_alpha(nb) {
+            if tag_closes_before_eof(bs, idx + 1u64) {
+                return true
+            }
+            return false
+        }
+        if nb == 0x2Fu8 {
+            if idx + 2u64 >= n {
+                return false
+            }
+            let nb2: u8 = bs[idx + 2u64]
+            if is_ascii_alpha(nb2) {
+                if tag_closes_before_eof(bs, idx + 2u64) {
+                    return true
+                }
+                return false
+            }
+            if nb2 == 0x3Eu8 {
+                p = idx + 3u64
+                continue
+            }
+            return true
+        }
+        if nb == 0x21u8 || nb == 0x3Fu8 {
+            return true
+        }
+        p = idx + 1u64
+    }
+    false
+}

@@ -1,0 +1,160 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs and `std.Tape`
+/// security, idempotence, and robustness property tests.
+namespace ammonia
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Budget Proofs (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_html_checks() -> bool {
+    let p1: bool = !is_html("A long plain text paragraph exceeding thirty two bytes for SIMD coverage 0123456789!")
+    let p2: bool = !is_html("Math: 2 < 3 and 5 > 4 & 1 == 1, no HTML tags here at all.")
+    let p3: bool = is_html("Prefix exceeding 32 bytes for SIMD scan before <b>tag</b>.")
+    let p4: bool = is_html("<!-- comment -->")
+    let p5: bool = is_html("nul\0byte")
+    p1 && p2 && p3 && p4 && p5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_url_scheme_checks(schemes: Set<str>) -> bool {
+    let ok1: bool = is_safe_url_scheme("https://example.com/path?a=1", schemes)
+    let ok2: bool = is_safe_url_scheme("  \tmailto:user@example.com  ", schemes)
+    let ok3: bool = is_safe_url_scheme("/relative/path/index.html", schemes)
+    let bad1: bool = !is_safe_url_scheme("javascript:alert(1)", schemes)
+    let bad2: bool = !is_safe_url_scheme(" \nJaVa\tScRiPt:void(0)", schemes)
+    let bad3: bool = !is_safe_url_scheme("vbscript:msgbox(1)", schemes)
+    let bad4: bool = !is_safe_url_scheme("data:text/html,hi", schemes)
+    let rel1: bool = is_url_relative("/foo/bar")
+    let rel2: bool = !is_url_relative("https://example.com")
+    let def1: bool = is_default_safe_url_scheme("https://example.com")
+    let def2: bool = !is_default_safe_url_scheme("javascript:1")
+    ok1 && ok2 && ok3 && bad1 && bad2 && bad3 && bad4 && rel1 && rel2 && def1 && def2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_clean_text_into_check(mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    clean_text_into("Hello <world> & \"friends\" / 'ok' = 1", mut out)
+    out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_plain_clean_into_check(mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    clean_into("Zero allocation SIMD fast path for plain UTF-8 text © 2026 — Café naïve 0123456789!", mut out)
+    out.len()
+}
+
+test "budget: is_html, url scheme validation, clean_text_into, and plain clean_into allocate 0 bytes" {
+    assert zero_alloc_is_html_checks()
+
+    let b: Builder = Builder.default()
+    assert zero_alloc_url_scheme_checks(b.url_schemes)
+
+    let buf1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let n1: u64 = zero_alloc_clean_text_into_check(mut buf1)
+    assert n1 > 36u64
+    assert buf1.into_str_lossy() == "Hello&#32;&lt;world&gt;&#32;&amp;&#32;&quot;friends&quot;&#32;&#47;&#32;&apos;ok&apos;&#32;&#61;&#32;1"
+
+    let buf2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let n2: u64 = zero_alloc_plain_clean_into_check(mut buf2)
+    assert n2 > 64u64
+    assert buf2.into_str_lossy() == "Zero allocation SIMD fast path for plain UTF-8 text © 2026 — Café naïve 0123456789!"
+}
+
+// ---------------------------------------------------------------------------
+// `std.Tape` Property & Adversarial Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn contains_ascii_ci(hay: str, needle_lower: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle_lower
+    if nb.len() == 0u64 || nb.len() > hb.len() {
+        return false
+    }
+    let lim: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        if matches_ascii_ci_at(hb, i, needle_lower) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn gen_html_fragment(mut t: std.Tape, max_pieces: u64) -> str {
+    let pieces: [str] = [
+        "<p>", "</p>", "<b>", "</b>", "<i>", "</i>", "<div>", "</div>",
+        "<a href=\"https://ex.test/a\">", "<a href=\"javascript:alert(1)\">",
+        "<a href=\"&#x6a;avascript:alert(1)\">", "<a href=\"\tjava\nscript:x\">",
+        "<a href=\"vbscript:evil\">", "<a href=\"data:text/html,hi\">", "</a>",
+        "<script>alert(1)</script>", "<style>body{color:red}</style>",
+        "<img src=\"https://ex.test/i.png\" onerror=\"alert(1)\" alt=\"x\">",
+        "<img src=\"javascript:x\" onload=\"alert(1)\">",
+        "<svg><iframe src=\"x\"></iframe></svg>",
+        "<span onclick=\"evil()\" title=\"ok\">", "</span>",
+        "<!-- comment -->", "<!DOCTYPE html>", "<br>", "<hr>",
+        "<table><tr><td>cell</td></tr></table>",
+        "plain text ", "1 < 2 & 3 > 2 ", "a&nbsp;b ", "&#60;script&#62;",
+        "<unknown attr=\"val\">", "</unknown>", "<>", "</>", "\0", "\r\n",
+    ]
+    let count: u64 = t.uint_span(1u64, max_pieces)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 24u64)
+    let i: u64 = 0u64
+    while i < count {
+        let idx: u64 = t.pick(pieces.len())
+        out.push_str(pieces[idx])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+test "property: xss payloads never survive clean and clean is idempotent" {
+    let seed: u64 = 1u64
+    while seed <= 128u64 {
+        let t: std.Tape = std.tape.fresh(seed)
+        let input: str = gen_html_fragment(mut t, 14u64)
+        let once: str = clean(input)
+        let twice: str = clean(once)
+        assert once == twice
+        assert !contains_ascii_ci(once, "<script")
+        assert !contains_ascii_ci(once, "<style")
+        assert !contains_ascii_ci(once, "<iframe")
+        assert !contains_ascii_ci(once, "javascript:")
+        assert !contains_ascii_ci(once, "vbscript:")
+        assert !contains_ascii_ci(once, "onerror=")
+        assert !contains_ascii_ci(once, "onload=")
+        assert !contains_ascii_ci(once, "onclick=")
+        seed += 1u64
+    }
+}
+
+test "property: hostile malformed html byte sequences never trap and stay valid utf8" {
+    let alphabet: [u8] = [
+        0x3Cu8, 0x3Eu8, 0x2Fu8, 0x21u8, 0x2Du8, 0x3Fu8, 0x26u8, 0x23u8,
+        0x3Bu8, 0x22u8, 0x27u8, 0x3Du8, 0x20u8, 0x09u8, 0x0Au8, 0x0Du8,
+        0x00u8, 0x61u8, 0x70u8, 0x73u8, 0x78u8, 0x30u8, 0x3Au8,
+    ]
+    let seed: u64 = 1000u64
+    while seed < 1128u64 {
+        let t: std.Tape = std.tape.fresh(seed)
+        let n: u64 = t.uint_span(0u64, 96u64)
+        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            raw.push_byte(alphabet[t.pick(alphabet.len())])
+            i += 1u64
+        }
+        let s: str = raw.into_str_lossy()
+        let _ = is_html(s)
+        let ct: str = clean_text(s)
+        assert !ct.contains("<")
+        assert !ct.contains(">")
+        let once: str = clean(s)
+        let twice: str = clean(once)
+        assert once == twice
+        seed += 1u64
+    }
+}

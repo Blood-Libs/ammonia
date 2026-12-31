@@ -1,0 +1,279 @@
+/// Unit tests for `ammonia` covering default allowlists, XSS vectors, HTML5
+/// serialization parity, `Builder` options, `clean_text`, and `is_html`.
+namespace ammonia
+
+test "default clean strips script and style content while keeping safe markup" {
+    assert clean("Hello <script>alert(1)</script><b>world</b>!") == "Hello <b>world</b>!"
+    assert clean("Before<style>body{display:none}</style>After") == "BeforeAfter"
+    assert clean("Plain text without any markup at all, 1234567890.") == "Plain text without any markup at all, 1234567890."
+    assert clean("Copyright © 2026 — Café naïve 日本語") == "Copyright © 2026 — Café naïve 日本語"
+}
+
+test "default clean injects link rel and filters attributes preserving order" {
+    let out: str = clean("<a href=\"https://example.com/docs\" title=\"Docs\" onclick=\"evil()\">Read</a>")
+    assert out == "<a href=\"https://example.com/docs\" title=\"Docs\" rel=\"noopener noreferrer\">Read</a>"
+
+    let dup_ok: str = clean("<a href=\"https://safe.test\" href=\"javascript:alert(1)\">ok</a>")
+    assert dup_ok == "<a href=\"https://safe.test\" rel=\"noopener noreferrer\">ok</a>"
+
+    let dup_bad: str = clean("<a href=\"javascript:alert(1)\" href=\"https://safe.test\">bad</a>")
+    assert dup_bad == "<a rel=\"noopener noreferrer\">bad</a>"
+}
+
+test "xss url schemes blocked including mixed case controls and html entities" {
+    assert clean("<a href=\"javascript:alert(1)\">x</a>") == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<a href=\"JaVaScRiPt:alert(1)\">x</a>") == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<a href=\"  \tjava\nscript:alert(1)\">x</a>") == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<a href=\"vbscript:msgbox(1)\">x</a>") == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<a href=\"data:text/html,<script>alert(1)</script>\">x</a>") == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<a href=\"&#106;&#97;&#118;&#97;&#115;&#99;&#114;&#105;&#112;&#116;:alert(1)\">x</a>")
+        == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<a href=\"&#x6a;ava&#x09;script&colon;alert(1)\">x</a>")
+        == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<a href=\"&#0000106avascript:alert(1)\">x</a>")
+        == "<a rel=\"noopener noreferrer\">x</a>"
+    assert clean("<img src=\"https://cdn.example.com/a.png\" alt=\"pic\" onerror=\"alert(1)\">")
+        == "<img src=\"https://cdn.example.com/a.png\" alt=\"pic\">"
+    assert clean("<img src=\"javascript:alert(1)\" alt=\"bad\">")
+        == "<img alt=\"bad\">"
+}
+
+test "allowed non-http url schemes and relative urls pass under default policy" {
+    assert clean("<a href=\"mailto:user@example.com\">mail</a>")
+        == "<a href=\"mailto:user@example.com\" rel=\"noopener noreferrer\">mail</a>"
+    assert clean("<a href=\"tel:+15550100\">call</a>")
+        == "<a href=\"tel:+15550100\" rel=\"noopener noreferrer\">call</a>"
+    assert clean("<a href=\"/relative/path?x=1&y=2\">rel</a>")
+        == "<a href=\"/relative/path?x=1&amp;y=2\" rel=\"noopener noreferrer\">rel</a>"
+    assert clean("<a href=\"#section-2\">jump</a>")
+        == "<a href=\"#section-2\" rel=\"noopener noreferrer\">jump</a>"
+}
+
+test "html5 serialization escaping void tags comments tables and entities" {
+    assert clean("1 < 2 & 3 > 2") == "1 &lt; 2 &amp; 3 &gt; 2"
+    assert clean("a&nbsp;b") == "a&nbsp;b"
+    assert clean("<a title=\"a &quot;b&quot; &amp; &nbsp;\">t</a>")
+        == "<a title=\"a &quot;b&quot; &amp; &nbsp;\" rel=\"noopener noreferrer\">t</a>"
+    assert clean("<p>line1<br>line2<hr><wbr></p>") == "<p>line1<br>line2</p><hr><wbr><p></p>"
+    assert clean("<!-- hidden -->keep<!-->ok<?xml version='1.0'?>") == "keepok"
+    assert clean("<!DOCTYPE html><html><head><title>Hi</title></head><body><p>Body</p></body></html>")
+        == "Hi<p>Body</p>"
+    assert clean("<table><tr><td>A</td><td>B</td></tr></table>")
+        == "<table><tbody><tr><td>A</td><td>B</td></tr></tbody></table>"
+    assert clean("<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>")
+        == "<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>"
+    assert clean("<p>one<p>two") == "<p>one</p><p>two</p>"
+    assert clean("<ul><li>a<li>b</ul>") == "<ul><li>a</li><li>b</li></ul>"
+}
+
+test "mxss namespace confusion and rawtext rcdata handling" {
+    let b: Builder = Builder.new()
+    b.add_tags(["iframe"])
+    let mxss: str = "<svg><iframe><a title=\"</iframe><img src onerror=alert(1)>\">test"
+    assert b.clean_str(mxss) == ""
+
+    let bt: Builder = Builder.new()
+    bt.add_tags(["textarea"])
+    assert bt.clean_str("<textarea>\n\nhi!</textarea>") == "<textarea>\nhi!</textarea>"
+    assert bt.clean_str("<textarea>&#10;hi!</textarea>") == "<textarea>hi!</textarea>"
+
+    assert clean("a\0b<p>c\0d</p>") == "ab<p>cd</p>"
+    assert clean("line1\r\nline2\rline3") == "line1\nline2\nline3"
+}
+
+test "builder allowed classes url relative deny and rewrite modes" {
+    let b: Builder = Builder.new()
+    b.add_allowed_classes("span", ["badge", "ok"])
+    b.set_url_relative(.Deny)
+    b.set_link_rel(.None)
+    assert b.clean_str("<span class=\"badge evil ok\">hi</span>") == "<span class=\"badge ok\">hi</span>"
+    assert b.clean_str("<span class=\"evil\">hi</span>") == "<span class=\"\">hi</span>"
+    assert b.clean_str("<a href=\"/local\">loc</a><a href=\"https://ex.com\">ext</a>")
+        == "<a>loc</a><a href=\"https://ex.com\">ext</a>"
+
+    let base: std.url.Url = std.url.parse("https://example.com/dir/page.html")?
+    let b2: Builder = Builder.new()
+    b2.set_link_rel(.None)
+    b2.set_url_relative(.RewriteWithBase(move base))
+    assert b2.clean_str("<a href=\"next.html\">n</a><a href=\"/root\">r</a>")
+        == "<a href=\"https://example.com/dir/next.html\">n</a><a href=\"https://example.com/root\">r</a>"
+
+    let root: std.url.Url = std.url.parse("https://example.com/repo/blob/main/")?
+    let b3: Builder = Builder.new()
+    b3.set_link_rel(.None)
+    b3.set_url_relative(.RewriteWithRoot { root: move root, path: "docs/index.md" })
+    assert b3.clean_str("<a href=\"guide.md\">g</a><a href=\"/README.md\">r</a><a href=\"/\">top</a>")
+        == "<a href=\"https://example.com/repo/blob/main/docs/guide.md\">g</a><a href=\"https://example.com/repo/blob/main/README.md\">r</a><a href=\"https://example.com/repo/blob/main/\">top</a>"
+}
+
+test "builder prefixes tag attribute values forced values id prefix comments and styles" {
+    let b: Builder = Builder.new()
+    b.add_generic_attributes(["id", "style"])
+    b.add_generic_attribute_prefixes(["data-", "aria-"])
+    b.add_tag_attribute_values("a", "target", ["_blank"])
+    b.set_tag_attribute_value("a", "data-fixed", "yes")
+    b.set_id_prefix(.Some("user-"))
+    b.set_strip_comments(false)
+    b.filter_style_properties(["color", "background-image"])
+
+    let h: str = "<!-- note --><a id=\"top\" href=\"https://a.test\" target=\"_BLANK\" data-x=\"1\" aria-label=\"go\" style=\"color: red; position: fixed; background-image: url(javascript:alert(1))\">go</a>"
+    let res: str = b.clean_str(h)
+    assert res == "<!-- note --><a id=\"user-top\" href=\"https://a.test\" target=\"_BLANK\" data-x=\"1\" aria-label=\"go\" style=\"color:red\" data-fixed=\"yes\" rel=\"noopener noreferrer\">go</a>"
+
+    // Idempotent id_prefix (already prefixed id not doubled)
+    assert b.clean_str("<p id=\"user-abc\">x</p>") == "<p id=\"user-abc\">x</p>"
+}
+
+test "builder srcset ping and validation errors" {
+    let b: Builder = Builder.new()
+    b.add_tag_attributes("img", ["srcset"])
+    b.add_tag_attributes("a", ["ping"])
+    b.set_link_rel(.None)
+    assert b.clean_str("<img srcset=\"https://a.test/1.png 1x, https://a.test/2.png 2x\">")
+        == "<img srcset=\"https://a.test/1.png 1x, https://a.test/2.png 2x\">"
+    assert b.clean_str("<img srcset=\"https://a.test/1.png 1x, javascript:evil 2x\">")
+        == "<img>"
+    assert b.clean_str("<a ping=\"https://a.test/p javascript:bad\">x</a>")
+        == "<a>x</a>"
+
+    // Contradictory configs fail Builder.validate()
+    let bad1: Builder = Builder.new()
+    bad1.add_generic_attributes(["rel"])
+    assert (try bad1.validate()) is .Err(.ConflictingLinkRel)
+
+    let bad2: Builder = Builder.new()
+    bad2.add_generic_attributes(["class"])
+    bad2.add_allowed_classes("span", ["ok"])
+    assert (try bad2.validate()) is .Err(.ConflictingAllowedClass)
+
+    let bad3: Builder = Builder.new()
+    bad3.add_clean_content_tags(["aside"])
+    assert (try bad3.validate()) is .Err(.CleanContentOverlap)
+
+    let bad4: Builder = Builder.new()
+    bad4.rm_clean_content_tags(["style"])
+    bad4.add_tags(["style"])
+    bad4.filter_style_properties(["color"])
+    assert (try bad4.validate()) is .Err(.StyleTagWithStyleFilter)
+}
+
+test "static default policy matches Builder.default() identically" {
+    let b: Builder = Builder.default()
+    assert b.tags.len() == 75u64
+    assert b.url_schemes.len() == 25u64
+    let tags: [str] = b.tags.items_view()
+    let i: u64 = 0u64
+    while i < tags.len() {
+        assert is_default_tag(tags[i])
+        i += 1u64
+    }
+    let schemes: [str] = b.url_schemes.items_view()
+    let j: u64 = 0u64
+    while j < schemes.len() {
+        let sb: [u8] = schemes[j]
+        assert is_default_url_scheme_bytes(sb)
+        j += 1u64
+    }
+    let sample: str = "<article><h1>Title</h1><p>Hello &amp; <a href=\"https://ex.com\" onclick=\"x\">link</a></p><script>bad()</script><img src=\"/x.png\" alt=\"a\" onerror=\"y\"><table><tr><td colspan=\"2\">cell</td></tr></table></article>"
+    assert clean(sample) == b.clean_str(sample)
+}
+
+test "clean_text escapes all 14 special characters and preserves utf8" {
+    let raw: str = "<>\"'`/&=\t\n\x0C\r\0 café"
+    let expected: str = "&lt;&gt;&quot;&apos;&grave;&#47;&amp;&#61;&#9;&#10;&#12;&#13;&#65533;&#32;café"
+    assert clean_text(raw) == expected
+    assert clean_text("plain123") == "plain123"
+}
+
+test "is_html detects tags comments doctypes nul and rejects plain text" {
+    assert !is_html("")
+    assert !is_html("Hello, world! 1 < 2 && 3 > 2 &amp; ok")
+    assert !is_html("unclosed <tag without end")
+    assert !is_html("trailing </")
+    assert !is_html("empty </> end tag")
+    assert is_html("<b>bold</b>")
+    assert is_html("</p>")
+    assert is_html("Vec::<u8>::new()")
+    assert is_html("<!-- comment -->")
+    assert is_html("<!-- unclosed comment")
+    assert is_html("<!DOCTYPE html>")
+    assert is_html("<?xml version=\"1.0\"?>")
+    assert is_html("has\0nul")
+}
+
+test "builder empty custom tags clean_content_tags and url attrs on cite" {
+    let be: Builder = Builder.empty()
+    assert be.clean_str("<script>drop()</script><p><b>only text</b><a href=\"https://ex.com\"> here</a></p>") == "only text here"
+
+    let bc: Builder = Builder.new()
+    bc.rm_tags(["span"])
+    bc.add_tags(["my-widget"])
+    bc.add_tag_attributes("my-widget", ["data-id"])
+    bc.add_clean_content_tags(["secret"])
+    assert bc.clean_str("<span>keep</span><secret>drop me</secret><my-widget data-id=\"42\">ok</my-widget>")
+        == "keep<my-widget data-id=\"42\">ok</my-widget>"
+
+    // blockquote/del/ins/q cite attribute is validated as URL
+    assert clean("<blockquote cite=\"https://ok.test/ref\">q</blockquote>")
+        == "<blockquote cite=\"https://ok.test/ref\">q</blockquote>"
+    assert clean("<blockquote cite=\"javascript:alert(1)\">q</blockquote>")
+        == "<blockquote>q</blockquote>"
+    assert clean("<del cite=\"javascript:x\" datetime=\"2026-01-01\">old</del>")
+        == "<del datetime=\"2026-01-01\">old</del>"
+}
+
+test "deeply nested tags and Document write_into never trap" {
+    let deep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6000u64)
+    let i: u64 = 0u64
+    while i < 600u64 {
+        deep.push_str("<div>")
+        i += 1u64
+    }
+    deep.push_str("core")
+    let j: u64 = 0u64
+    while j < 600u64 {
+        deep.push_str("</div>")
+        j += 1u64
+    }
+    let s: str = deep.into_str_lossy()
+    let b: Builder = Builder.new()
+    let doc: Document = b.clean(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6000u64)
+    doc.write_into(mut out)
+    let rendered: str = out.into_str_lossy()
+    assert rendered.contains("core")
+    assert rendered.starts_with("<div>")
+    assert rendered.ends_with("</div>")
+}
+
+test "pre newline stripping details ruby and colgroup table rules" {
+    assert clean("<pre>\ncode()</pre>") == "<pre>code()</pre>"
+    assert clean("<pre>\n\ncode()</pre>") == "<pre>\ncode()</pre>"
+    assert clean("<details><summary>More</summary><p>Info</p></details>")
+        == "<details><summary>More</summary><p>Info</p></details>"
+    assert clean("<ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby>")
+        == "<ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby>"
+    assert clean("<table><col span=\"2\"><tr><td>1</td><td>2</td></tr></table>")
+        == "<table><colgroup><col span=\"2\"></colgroup><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"
+}
+
+test "rm_clean_content_tags unwraps script text instead of dropping subtree" {
+    let b: Builder = Builder.new()
+    b.rm_clean_content_tags(["script"])
+    assert b.clean_str("<script>x < y</script>") == "x &lt; y"
+}
+
+test "srcset parser handles width density invalid descriptors and rewriting" {
+    let srcs: Vec<ImageSource> = parse_srcset("img1.png 1x, img2.png 2.5x, img3.png 800w, bad.png -1x")
+    assert srcs.len() == 3u64
+    assert srcs[0u64].url == "img1.png"
+    assert srcs[2u64].url == "img3.png"
+    assert srcs[2u64].width == .Some(800u64)
+
+    let base: std.url.Url = std.url.parse("https://cdn.example.com/assets/")?
+    let b: Builder = Builder.new()
+    b.add_tag_attributes("img", ["srcset"])
+    b.set_url_relative(.RewriteWithBase(move base))
+    assert b.clean_str("<img srcset=\"a.png 1x, b.png 640w\">")
+        == "<img srcset=\"https://cdn.example.com/assets/a.png 1x, https://cdn.example.com/assets/b.png 640w\">"
+}

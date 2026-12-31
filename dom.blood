@@ -1,0 +1,197 @@
+/// Flat arena DOM representation with compact `u32` handles and explicit sibling links.
+namespace ammonia
+
+/// Sentinel handle indicating an absent node.
+pub const NO_NODE: u32 = 0xFFFF_FFFFu32
+
+/// Single HTML/SVG/MathML attribute on an element node.
+pub struct Attr {
+    pub name: str,
+    pub value: str,
+}
+
+/// Discriminant for arena DOM nodes.
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Root,
+    Element,
+    Text,
+    Comment,
+    Doctype,
+}
+
+/// Single node stored inside [[Dom]].
+pub struct Node {
+    pub kind: NodeKind,
+    pub ns: Namespace,
+    pub tag: str,
+    pub text: str,
+    pub attrs: Vec<Attr>,
+    pub parent: u32,
+    pub first_child: u32,
+    pub last_child: u32,
+    pub prev_sibling: u32,
+    pub next_sibling: u32,
+}
+
+/// Arena-allocated HTML fragment tree rooted at node index `0`.
+pub struct Dom {
+    pub nodes: Vec<Node>,
+    pub has_svg_anim: bool,
+}
+
+/// Creates a fresh [[Dom]] with a synthetic root node at handle `0`.
+pub fn Dom.new(est_nodes: u64) -> Dom {
+    let cap: u64 = if est_nodes < 8u64 { 8u64 } else { est_nodes }
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(cap)
+    nodes.push(Node {
+        kind: .Root,
+        ns: .Html,
+        tag: "div",
+        text: "",
+        attrs: Vec.new<Attr>(),
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: NO_NODE,
+        next_sibling: NO_NODE,
+    })
+    Dom { nodes: move nodes, has_svg_anim: false }
+}
+
+/// Allocates an element node and returns its arena handle.
+pub fn Dom.alloc_element(mut dom: Dom, ns: Namespace, move tag: str, move attrs: Vec<Attr>) -> u32 {
+    if (ns is .Svg) && is_svg_animation_tag_name(ns, tag) {
+        dom.has_svg_anim = true
+    }
+    let idx: u32 = dom.nodes.len().to_u32()
+    dom.nodes.push(Node {
+        kind: .Element,
+        ns: ns,
+        tag: move tag,
+        text: "",
+        attrs: move attrs,
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: NO_NODE,
+        next_sibling: NO_NODE,
+    })
+    idx
+}
+
+/// Allocates a text node and returns its arena handle.
+pub fn Dom.alloc_text(mut dom: Dom, move text: str) -> u32 {
+    let idx: u32 = dom.nodes.len().to_u32()
+    dom.nodes.push(Node {
+        kind: .Text,
+        ns: .Html,
+        tag: "",
+        text: move text,
+        attrs: Vec.new<Attr>(),
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: NO_NODE,
+        next_sibling: NO_NODE,
+    })
+    idx
+}
+
+/// Allocates a comment node and returns its arena handle.
+pub fn Dom.alloc_comment(mut dom: Dom, move text: str) -> u32 {
+    let idx: u32 = dom.nodes.len().to_u32()
+    dom.nodes.push(Node {
+        kind: .Comment,
+        ns: .Html,
+        tag: "",
+        text: move text,
+        attrs: Vec.new<Attr>(),
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: NO_NODE,
+        next_sibling: NO_NODE,
+    })
+    idx
+}
+
+/// Appends `child` as the last child of `parent`, coalescing adjacent text nodes.
+pub fn Dom.append_child(mut dom: Dom, parent: u32, child: u32) {
+    let pi: u64 = parent.to_u64()
+    let ci: u64 = child.to_u64()
+    let last: u32 = dom.nodes[pi].last_child
+    dom.nodes[ci].parent = parent
+    dom.nodes[ci].prev_sibling = last
+    dom.nodes[ci].next_sibling = NO_NODE
+    if last == NO_NODE {
+        dom.nodes[pi].first_child = child
+        dom.nodes[pi].last_child = child
+    } else {
+        dom.nodes[last.to_u64()].next_sibling = child
+        dom.nodes[pi].last_child = child
+    }
+}
+
+/// Appends text to `parent`, merging into the trailing text node when possible.
+pub fn Dom.append_text(mut dom: Dom, parent: u32, move text: str) {
+    if text.is_empty() {
+        return
+    }
+    let last: u32 = dom.nodes[parent.to_u64()].last_child
+    if last != NO_NODE && (dom.nodes[last.to_u64()].kind is .Text) {
+        dom.nodes[last.to_u64()].text.push(text)
+        return
+    }
+    let id: u32 = dom.alloc_text(move text)
+    dom.append_child(parent, id)
+}
+
+/// Collects all direct child handles of `node` in reverse order (for LIFO traversal)
+/// and detaches `node`'s child pointers.
+pub fn Dom.detach_children_rev(mut dom: Dom, node: u32, mut stack: Vec<u32>) {
+    let cur: u32 = dom.nodes[node.to_u64()].last_child
+    dom.nodes[node.to_u64()].first_child = NO_NODE
+    dom.nodes[node.to_u64()].last_child = NO_NODE
+    while cur != NO_NODE {
+        let prev: u32 = dom.nodes[cur.to_u64()].prev_sibling
+        dom.nodes[cur.to_u64()].prev_sibling = NO_NODE
+        dom.nodes[cur.to_u64()].next_sibling = NO_NODE
+        stack.push(cur)
+        cur = prev
+    }
+}
+
+/// Reparents all direct children of `from_node` to `new_parent` (setting `.parent` only).
+pub fn Dom.reparent_children(mut dom: Dom, from_node: u32, new_parent: u32) {
+    let cur: u32 = dom.nodes[from_node.to_u64()].first_child
+    while cur != NO_NODE {
+        dom.nodes[cur.to_u64()].parent = new_parent
+        cur = dom.nodes[cur.to_u64()].next_sibling
+    }
+}
+
+/// Detaches all descendants from `node`.
+pub fn Dom.clear_children(mut dom: Dom, node: u32) {
+    dom.nodes[node.to_u64()].first_child = NO_NODE
+    dom.nodes[node.to_u64()].last_child = NO_NODE
+}
+
+/// Returns `true` if `tag` is an HTML void element (never has children or end tag).
+pub fn is_void_element(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed"
+        | "frame" | "hr" | "img" | "input" | "keygen" | "link" | "meta"
+        | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `tag` serializes child text nodes unescaped in HTML5.
+pub fn is_raw_serialize_element(tag: str) -> bool {
+    match tag {
+        "iframe" | "noembed" | "noframes" | "noscript" | "plaintext"
+        | "script" | "style" | "xmp" => true,
+        _ => false,
+    }
+}

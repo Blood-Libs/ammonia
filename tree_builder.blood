@@ -1,0 +1,377 @@
+/// HTML5 fragment tree builder (`<div>` context) over [[HtmlLexer]] and [[Dom]].
+namespace ammonia
+
+priv const MAX_DOM_DEPTH: u64 = 512u64
+
+priv fn closes_open_p(tag: str) -> bool {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "center" | "dd"
+        | "details" | "dialog" | "dir" | "div" | "dl" | "dt" | "fieldset"
+        | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3"
+        | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "li" | "listing"
+        | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "search" | "section"
+        | "summary" | "table" | "ul" => true,
+        _ => false,
+    }
+}
+
+priv fn is_heading_tag(tag: str) -> bool {
+    tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+}
+
+priv fn is_table_inner_tag(tag: str) -> bool {
+    match tag {
+        "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true,
+        _ => false,
+    }
+}
+
+priv fn is_foreign_breakout_tag(tag: str) -> bool {
+    match tag {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd"
+        | "div" | "dl" | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4"
+        | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu"
+        | "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span"
+        | "strong" | "strike" | "sub" | "sup" | "table" | "tt" | "u" | "ul"
+        | "var" => true,
+        _ => false,
+    }
+}
+
+priv fn adjust_svg_tag_name(tag: str) -> str {
+    match tag {
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => tag.clone(),
+    }
+}
+
+priv fn is_html_integration_point(dom: Dom, node: u32) -> bool {
+    let nd_ns: Namespace = dom.nodes[node.to_u64()].ns
+    let tag: view str = dom.nodes[node.to_u64()].tag
+    if nd_ns is .Svg {
+        return tag == "foreignObject" || tag == "desc" || tag == "title"
+    }
+    if nd_ns is .MathMl {
+        return tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms"
+            || tag == "mtext" || tag == "annotation-xml"
+    }
+    false
+}
+
+priv fn find_open_in_scope(dom: Dom, open: Vec<u32>, tag: str, stop_at_table: bool) -> Option<u64> {
+    let i: u64 = open.len()
+    while i > 1u64 {
+        i -= 1u64
+        let nd: u32 = open[i]
+        let t: view str = dom.nodes[nd.to_u64()].tag
+        if (dom.nodes[nd.to_u64()].ns is .Html) && t == tag {
+            return .Some(i)
+        }
+        if stop_at_table && (dom.nodes[nd.to_u64()].ns is .Html)
+            && (t == "table" || t == "template" || t == "html")
+        {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn pop_to_len(mut open: Vec<u32>, target_len: u64) {
+    while open.len() > target_len {
+        let _ = open.pop() ?? 0u32
+    }
+}
+
+priv fn close_p_if_open(dom: Dom, mut open: Vec<u32>) {
+    match find_open_in_scope(dom, open, "p", true) {
+        .Some(idx) => pop_to_len(mut open, idx),
+        .None => (),
+    }
+}
+
+priv fn close_list_item_if_open(dom: Dom, mut open: Vec<u32>, is_li: bool) {
+    let i: u64 = open.len()
+    while i > 1u64 {
+        i -= 1u64
+        let nd: u32 = open[i]
+        if !(dom.nodes[nd.to_u64()].ns is .Html) {
+            continue
+        }
+        let t: view str = dom.nodes[nd.to_u64()].tag
+        if is_li && t == "li" {
+            pop_to_len(mut open, i)
+            return
+        }
+        if !is_li && (t == "dd" || t == "dt") {
+            pop_to_len(mut open, i)
+            return
+        }
+        if t == "ul" || t == "ol" || t == "menu" || t == "dl" || t == "table" || t == "div" {
+            return
+        }
+    }
+}
+
+priv fn find_nearest_table(dom: Dom, open: Vec<u32>) -> Option<u64> {
+    let i: u64 = open.len()
+    while i > 1u64 {
+        i -= 1u64
+        let nd: u32 = open[i]
+        if (dom.nodes[nd.to_u64()].ns is .Html) && dom.nodes[nd.to_u64()].tag == "table" {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_table_parent(mut dom: Dom, mut open: Vec<u32>, tag: str) -> bool {
+    let tbl_idx: u64 = match find_nearest_table(dom, open) {
+        .Some(idx) => idx,
+        .None => return false,
+    }
+    if tag == "caption" || tag == "colgroup" || tag == "thead" || tag == "tbody" || tag == "tfoot" {
+        pop_to_len(mut open, tbl_idx + 1u64)
+        return true
+    }
+    if tag == "col" {
+        let cur: u32 = open[open.len() - 1u64]
+        if dom.nodes[cur.to_u64()].tag != "colgroup" {
+            pop_to_len(mut open, tbl_idx + 1u64)
+            let cg: u32 = dom.alloc_element(.Html, "colgroup", Vec.new<Attr>())
+            dom.append_child(open[tbl_idx], cg)
+            open.push(cg)
+        }
+        return true
+    }
+    if tag == "tr" {
+        let cur_idx: u64 = open.len()
+        while cur_idx > tbl_idx + 1u64 {
+            let t: view str = dom.nodes[open[cur_idx - 1u64].to_u64()].tag
+            if t == "thead" || t == "tbody" || t == "tfoot" {
+                pop_to_len(mut open, cur_idx)
+                return true
+            }
+            cur_idx -= 1u64
+        }
+        pop_to_len(mut open, tbl_idx + 1u64)
+        let tb: u32 = dom.alloc_element(.Html, "tbody", Vec.new<Attr>())
+        dom.append_child(open[tbl_idx], tb)
+        open.push(tb)
+        return true
+    }
+    if tag == "td" || tag == "th" {
+        let cur_idx: u64 = open.len()
+        while cur_idx > tbl_idx + 1u64 {
+            let t: view str = dom.nodes[open[cur_idx - 1u64].to_u64()].tag
+            if t == "tr" {
+                pop_to_len(mut open, cur_idx)
+                return true
+            }
+            cur_idx -= 1u64
+        }
+        let _ = ensure_table_parent(mut dom, mut open, "tr")
+        let tr: u32 = dom.alloc_element(.Html, "tr", Vec.new<Attr>())
+        dom.append_child(open[open.len() - 1u64], tr)
+        open.push(tr)
+        return true
+    }
+    true
+}
+
+priv fn strip_leading_lf(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len() > 0u64 && bs[0u64] == 0x0Au8 {
+        return s[1u64..bs.len()].clone()
+    }
+    s.clone()
+}
+
+/// Parses an HTML fragment (as if inside a `<div>`) into a flat arena [[Dom]].
+pub fn parse_fragment_html(src: str) -> Dom {
+    let bs: [u8] = src
+    let est: u64 = bs.len() / 16u64 + 16u64
+    let dom: Dom = Dom.new(est)
+    let open: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    open.push(0u32)
+    let lex: HtmlLexer = HtmlLexer.new()
+    let skip_first_lf: bool = false
+
+    while true {
+        let cur_node: u32 = open[open.len() - 1u64]
+        let cur_ns: Namespace = dom.nodes[cur_node.to_u64()].ns
+        lex.in_foreign = !(cur_ns is .Html) && !is_html_integration_point(dom, cur_node)
+
+        let tok: Token = lex.next_token(bs)
+        match tok {
+            .Eof => break,
+            .Doctype => { skip_first_lf = false },
+            .Comment(data) => {
+                skip_first_lf = false
+                let cid: u32 = dom.alloc_comment(move data)
+                dom.append_child(cur_node, cid)
+            },
+            .Text(data) => {
+                if skip_first_lf {
+                    skip_first_lf = false
+                    let trimmed: str = strip_leading_lf(data)
+                    dom.append_text(cur_node, move trimmed)
+                } else {
+                    dom.append_text(cur_node, move data)
+                }
+            },
+            .StartTag { name, attrs, self_closing } => {
+                skip_first_lf = false
+                if lex.in_foreign {
+                    if is_foreign_breakout_tag(name) {
+                        while open.len() > 1u64 {
+                            let top: u32 = open[open.len() - 1u64]
+                            if (dom.nodes[top.to_u64()].ns is .Html) || is_html_integration_point(dom, top) {
+                                break
+                            }
+                            let _ = open.pop() ?? 0u32
+                        }
+                        cur_node = open[open.len() - 1u64]
+                        cur_ns = dom.nodes[cur_node.to_u64()].ns
+                        lex.in_foreign = false
+                    } else {
+                        let adj_name: str = if cur_ns is .Svg { adjust_svg_tag_name(name) } else { name.clone() }
+                        let eid: u32 = dom.alloc_element(cur_ns, move adj_name, move attrs)
+                        dom.append_child(cur_node, eid)
+                        if !self_closing && open.len() < MAX_DOM_DEPTH {
+                            open.push(eid)
+                        }
+                        continue
+                    }
+                }
+                if name == "html" || name == "head" || name == "body" {
+                    continue
+                }
+                if is_table_inner_tag(name) {
+                    if !ensure_table_parent(mut dom, mut open, name) {
+                        continue
+                    }
+                    cur_node = open[open.len() - 1u64]
+                } else {
+                    if closes_open_p(name) {
+                        close_p_if_open(dom, mut open)
+                    }
+                    if name == "li" {
+                        close_list_item_if_open(dom, mut open, true)
+                    } else if name == "dd" || name == "dt" {
+                        close_list_item_if_open(dom, mut open, false)
+                    } else if is_heading_tag(name) {
+                        let top: u32 = open[open.len() - 1u64]
+                        if (dom.nodes[top.to_u64()].ns is .Html) && is_heading_tag(dom.nodes[top.to_u64()].tag) {
+                            let _ = open.pop() ?? 0u32
+                        }
+                    }
+                    cur_node = open[open.len() - 1u64]
+                }
+                let child_ns: Namespace = if name == "svg" {
+                    .Svg
+                } else if name == "math" {
+                    .MathMl
+                } else {
+                    .Html
+                }
+                let tag_copy: str = name.clone()
+                let eid: u32 = dom.alloc_element(child_ns, move name, move attrs)
+                dom.append_child(cur_node, eid)
+                if (child_ns is .Html) && is_void_element(tag_copy) {
+                    continue
+                }
+                if !(child_ns is .Html) && self_closing {
+                    continue
+                }
+                if open.len() < MAX_DOM_DEPTH {
+                    open.push(eid)
+                }
+                if child_ns is .Html {
+                    if tag_copy == "script" {
+                        lex.mode = .Script
+                        lex.end_tag = "script"
+                    } else if tag_copy == "style" || tag_copy == "xmp" || tag_copy == "iframe"
+                        || tag_copy == "noembed" || tag_copy == "noframes" || tag_copy == "noscript"
+                    {
+                        lex.mode = .RawText
+                        lex.end_tag = move tag_copy
+                    } else if tag_copy == "title" || tag_copy == "textarea" {
+                        lex.mode = .RcData
+                        if tag_copy == "textarea" {
+                            skip_first_lf = true
+                        }
+                        lex.end_tag = move tag_copy
+                    } else if tag_copy == "plaintext" {
+                        lex.mode = .PlainText
+                    } else if tag_copy == "pre" || tag_copy == "listing" {
+                        skip_first_lf = true
+                    }
+                }
+            },
+            .EndTag(name) => {
+                skip_first_lf = false
+                if name == "br" && !lex.in_foreign {
+                    let br_id: u32 = dom.alloc_element(.Html, "br", Vec.new<Attr>())
+                    dom.append_child(cur_node, br_id)
+                    continue
+                }
+                if name == "p" && !lex.in_foreign {
+                    match find_open_in_scope(dom, open, "p", true) {
+                        .Some(idx) => pop_to_len(mut open, idx),
+                        .None => {
+                            let pid: u32 = dom.alloc_element(.Html, "p", Vec.new<Attr>())
+                            dom.append_child(cur_node, pid)
+                        },
+                    }
+                    continue
+                }
+                let idx: u64 = open.len()
+                while idx > 1u64 {
+                    idx -= 1u64
+                    let nd: u32 = open[idx]
+                    let nd_tag: view str = dom.nodes[nd.to_u64()].tag
+                    if std.text.eq_ignore_ascii_case(nd_tag, name) {
+                        pop_to_len(mut open, idx)
+                        break
+                    }
+                    if !(dom.nodes[nd.to_u64()].ns is .Html) && (cur_ns is .Html) {
+                        break
+                    }
+                }
+            },
+        }
+    }
+    dom
+}

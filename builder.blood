@@ -1,0 +1,303 @@
+/// Sanitizer configuration (`Builder`), namespace helpers, and default allowlists
+/// matching `ammonia 4.2.8`.
+namespace ammonia
+
+// ---------------------------------------------------------------------------
+// Namespaces & Tag Classification
+// ---------------------------------------------------------------------------
+
+/// XML/HTML element namespace tracked during parsing and scrubbing.
+@derive(Copy, Eq)
+pub enum Namespace {
+    Html,
+    Svg,
+    MathMl,
+}
+
+/// Configuration inconsistency detected by [[Builder.validate]].
+@derive(Copy, Eq)
+pub enum ConfigError {
+    ConflictingLinkRel,
+    ConflictingAllowedClass,
+    CleanContentOverlap,
+    StyleTagWithStyleFilter,
+}
+
+/// Returns `true` if `(ns, element)` is an SVG animation element.
+pub fn is_svg_animation_tag_name(ns: Namespace, element: str) -> bool {
+    if !(ns is .Svg) {
+        return false
+    }
+    match element {
+        "animate" | "animateColor" | "animateMotion" | "animateTransform" | "set" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `element` is a known SVG element local name.
+pub fn is_svg_tag(element: str) -> bool {
+    match element {
+        "a" | "animate" | "animateColor" | "animateMotion" | "animateTransform"
+        | "circle" | "clipPath" | "defs" | "desc" | "discard" | "ellipse"
+        | "feBlend" | "feColorMatrix" | "feComponentTransfer" | "feComposite"
+        | "feConvolveMatrix" | "feDiffuseLighting" | "feDisplacementMap"
+        | "feDistantLight" | "feDropShadow" | "feFlood" | "feFuncA" | "feFuncB"
+        | "feFuncG" | "feFuncR" | "feGaussianBlur" | "feImage" | "feMerge"
+        | "feMergeNode" | "feMorphology" | "feOffset" | "fePointLight"
+        | "feSpecularLighting" | "feSpotLight" | "feTile" | "feTurbulence"
+        | "filter" | "foreignObject" | "g" | "image" | "line" | "linearGradient"
+        | "marker" | "mask" | "metadata" | "mpath" | "path" | "pattern"
+        | "polygon" | "polyline" | "radialGradient" | "rect" | "script" | "set"
+        | "stop" | "style" | "svg" | "switch" | "symbol" | "text" | "textPath"
+        | "title" | "tspan" | "use" | "view" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `element` is a known MathML element local name.
+pub fn is_mathml_tag(element: str) -> bool {
+    match element {
+        "abs" | "and" | "annotation" | "annotation-xml" | "apply" | "approx"
+        | "arccos" | "arccosh" | "arccot" | "arccoth" | "arccsc" | "arccsch"
+        | "arcsec" | "arcsech" | "arcsin" | "arcsinh" | "arctan" | "arctanh"
+        | "arg" | "bind" | "bvar" | "card" | "cartesianproduct" | "cbytes"
+        | "ceiling" | "cerror" | "ci" | "cn" | "codomain" | "complexes"
+        | "compose" | "condition" | "conjugate" | "cos" | "cosh" | "cot" | "coth"
+        | "cs" | "csc" | "csch" | "csymbol" | "curl" | "declare" | "degree"
+        | "determinant" | "diff" | "divergence" | "divide" | "domain"
+        | "domainofapplication" | "emptyset" | "eq" | "equivalent" | "eulergamma"
+        | "exists" | "exp" | "exponentiale" | "factorial" | "factorof" | "false"
+        | "floor" | "fn" | "forall" | "gcd" | "geq" | "grad" | "gt" | "ident"
+        | "image" | "imaginary" | "imaginaryi" | "implies" | "in" | "infinity"
+        | "int" | "integers" | "intersect" | "interval" | "inverse" | "lambda"
+        | "laplacian" | "lcm" | "leq" | "limit" | "list" | "ln" | "log"
+        | "logbase" | "lowlimit" | "lt" | "maction" | "maligngroup" | "malignmark"
+        | "math" | "matrix" | "matrixrow" | "max" | "mean" | "median" | "menclose"
+        | "merror" | "mfenced" | "mfrac" | "mglyph" | "mi" | "min" | "minus"
+        | "mlabeledtr" | "mlongdiv" | "mmultiscripts" | "mn" | "mo" | "mode"
+        | "moment" | "momentabout" | "mover" | "mpadded" | "mphantom"
+        | "mprescripts" | "mroot" | "mrow" | "ms" | "mscarries" | "mscarry"
+        | "msgroup" | "msline" | "mspace" | "msqrt" | "msrow" | "mstack" | "mstyle"
+        | "msub" | "msubsup" | "msup" | "mtable" | "mtd" | "mtext" | "mtr"
+        | "munder" | "munderover" | "naturalnumbers" | "neq" | "none" | "not"
+        | "notanumber" | "notin" | "notprsubset" | "notsubset" | "or" | "otherwise"
+        | "outerproduct" | "partialdiff" | "pi" | "piece" | "piecewise" | "plus"
+        | "power" | "primes" | "product" | "prsubset" | "quotient" | "rationals"
+        | "real" | "reals" | "reln" | "rem" | "root" | "scalarproduct" | "sdev"
+        | "sec" | "sech" | "selector" | "semantics" | "sep" | "set" | "setdiff"
+        | "share" | "sin" | "sinh" | "span" | "subset" | "sum" | "tan" | "tanh"
+        | "tendsto" | "times" | "transpose" | "true" | "union" | "uplimit"
+        | "variance" | "vector" | "vectorproduct" | "xor" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if `element` is valid in the HTML namespace.
+pub fn is_html_tag(element: str) -> bool {
+    if !is_svg_tag(element) && !is_mathml_tag(element) {
+        return true
+    }
+    match element {
+        "title" | "style" | "font" | "a" | "script" | "span" => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static Default Policy Matchers (Zero Allocation Fast Path)
+// ---------------------------------------------------------------------------
+
+/// Default allowed HTML tags (75 elements).
+pub fn is_default_tag(tag: str) -> bool {
+    match tag {
+        "a" | "abbr" | "acronym" | "area" | "article" | "aside" | "b" | "bdi"
+        | "bdo" | "blockquote" | "br" | "caption" | "center" | "cite" | "code"
+        | "col" | "colgroup" | "data" | "dd" | "del" | "details" | "dfn" | "div"
+        | "dl" | "dt" | "em" | "figcaption" | "figure" | "footer" | "h1" | "h2"
+        | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "i" | "img"
+        | "ins" | "kbd" | "li" | "map" | "mark" | "nav" | "ol" | "p" | "pre"
+        | "q" | "rp" | "rt" | "rtc" | "ruby" | "s" | "samp" | "small" | "span"
+        | "strike" | "strong" | "sub" | "summary" | "sup" | "table" | "tbody"
+        | "td" | "th" | "thead" | "time" | "tr" | "tt" | "u" | "ul" | "var"
+        | "wbr" => true,
+        _ => false,
+    }
+}
+
+/// Default content-stripped tags (`script`, `style`).
+pub fn is_default_clean_content_tag(tag: str) -> bool {
+    tag == "script" || tag == "style"
+}
+
+/// Default generic attributes (`lang`, `title`).
+pub fn is_default_generic_attr(attr: str) -> bool {
+    attr == "lang" || attr == "title"
+}
+
+/// Default per-tag allowed attributes.
+pub fn is_default_tag_attr(tag: str, attr: str) -> bool {
+    match tag {
+        "a" => attr == "href" || attr == "hreflang",
+        "bdo" => attr == "dir",
+        "blockquote" | "q" => attr == "cite",
+        "col" | "colgroup" => attr == "align" || attr == "char" || attr == "charoff" || attr == "span",
+        "del" | "ins" => attr == "cite" || attr == "datetime",
+        "hr" => attr == "align" || attr == "size" || attr == "width",
+        "img" => attr == "align" || attr == "alt" || attr == "height" || attr == "src" || attr == "width",
+        "ol" => attr == "start",
+        "table" => attr == "align" || attr == "char" || attr == "charoff" || attr == "summary",
+        "tbody" | "tfoot" | "thead" | "tr" => attr == "align" || attr == "char" || attr == "charoff",
+        "td" => attr == "align" || attr == "char" || attr == "charoff" || attr == "colspan" || attr == "headers" || attr == "rowspan",
+        "th" => attr == "align" || attr == "char" || attr == "charoff" || attr == "colspan" || attr == "headers" || attr == "rowspan" || attr == "scope",
+        _ => false,
+    }
+}
+
+/// Default allowed URL schemes (25 schemes), matching on lowercased scheme bytes.
+pub fn is_default_url_scheme_bytes(scheme: [u8]) -> bool {
+    let n: u64 = scheme.len()
+    if n == 2u64 {
+        return bytes_eq_str(scheme, "im") || bytes_eq_str(scheme, "mx")
+    }
+    if n == 3u64 {
+        return bytes_eq_str(scheme, "ftp") || bytes_eq_str(scheme, "geo")
+            || bytes_eq_str(scheme, "irc") || bytes_eq_str(scheme, "mms")
+            || bytes_eq_str(scheme, "sip") || bytes_eq_str(scheme, "sms")
+            || bytes_eq_str(scheme, "ssh") || bytes_eq_str(scheme, "tel")
+            || bytes_eq_str(scheme, "url")
+    }
+    if n == 4u64 {
+        return bytes_eq_str(scheme, "http") || bytes_eq_str(scheme, "ftps")
+            || bytes_eq_str(scheme, "ircs") || bytes_eq_str(scheme, "news")
+            || bytes_eq_str(scheme, "nntp") || bytes_eq_str(scheme, "wtai")
+            || bytes_eq_str(scheme, "xmpp")
+    }
+    if n == 5u64 {
+        return bytes_eq_str(scheme, "https") || bytes_eq_str(scheme, "smsto")
+    }
+    if n == 6u64 {
+        return bytes_eq_str(scheme, "mailto") || bytes_eq_str(scheme, "magnet")
+            || bytes_eq_str(scheme, "webcal")
+    }
+    if n == 7u64 {
+        return bytes_eq_str(scheme, "bitcoin")
+    }
+    if n == 11u64 {
+        return bytes_eq_str(scheme, "openpgp4fpr")
+    }
+    false
+}
+
+/// Zero-allocation default-scheme check on a URL string.
+pub fn is_default_safe_url_scheme(url: str) -> bool {
+    let bs: [u8] = url
+    let buf: [u8; 64] = [0u8; 64]
+    let slen: u64 = extract_url_scheme_buf(bs, mut buf)
+    if slen == 0u64 {
+        return true
+    }
+    is_default_url_scheme_bytes(buf[0u64..slen])
+}
+
+// ---------------------------------------------------------------------------
+// Sanitizer Builder
+// ---------------------------------------------------------------------------
+
+/// Configurable HTML5 allowlist sanitizer matching `ammonia 4.2.8`.
+pub struct Builder {
+    pub tags: Set<str>,
+    pub clean_content_tags: Set<str>,
+    pub tag_attributes: Map<str, Set<str>>,
+    pub tag_attribute_values: Map<str, Map<str, Set<str>>>,
+    pub set_tag_attribute_values: Map<str, Map<str, str>>,
+    pub generic_attributes: Set<str>,
+    pub url_schemes: Set<str>,
+    pub url_relative: UrlRelative,
+    pub link_rel: Option<str>,
+    pub allowed_classes: Map<str, Set<str>>,
+    pub strip_comments: bool,
+    pub id_prefix: Option<str>,
+    pub generic_attribute_prefixes: Option<Set<str>>,
+    pub style_properties: Option<Set<str>>,
+}
+
+priv fn make_str_set(items: [str]) -> Set<str> {
+    let s: Set<str> = Set.with_capacity<str>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let _ = s.insert(items[i].clone())
+        i += 1u64
+    }
+    s
+}
+
+/// Creates a [[Builder]] pre-populated with `ammonia 4.2.8` safe defaults.
+pub fn Builder.default() -> Builder {
+    let tags: Set<str> = make_str_set([
+        "a", "abbr", "acronym", "area", "article", "aside", "b", "bdi",
+        "bdo", "blockquote", "br", "caption", "center", "cite", "code",
+        "col", "colgroup", "data", "dd", "del", "details", "dfn", "div",
+        "dl", "dt", "em", "figcaption", "figure", "footer", "h1", "h2",
+        "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "i", "img",
+        "ins", "kbd", "li", "map", "mark", "nav", "ol", "p", "pre",
+        "q", "rp", "rt", "rtc", "ruby", "s", "samp", "small", "span",
+        "strike", "strong", "sub", "summary", "sup", "table", "tbody",
+        "td", "th", "thead", "time", "tr", "tt", "u", "ul", "var", "wbr",
+    ])
+    let clean_content_tags: Set<str> = make_str_set(["script", "style"])
+    let generic_attributes: Set<str> = make_str_set(["lang", "title"])
+    let tag_attributes: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    tag_attributes.insert("a", make_str_set(["href", "hreflang"]))
+    tag_attributes.insert("bdo", make_str_set(["dir"]))
+    tag_attributes.insert("blockquote", make_str_set(["cite"]))
+    tag_attributes.insert("col", make_str_set(["align", "char", "charoff", "span"]))
+    tag_attributes.insert("colgroup", make_str_set(["align", "char", "charoff", "span"]))
+    tag_attributes.insert("del", make_str_set(["cite", "datetime"]))
+    tag_attributes.insert("hr", make_str_set(["align", "size", "width"]))
+    tag_attributes.insert("img", make_str_set(["align", "alt", "height", "src", "width"]))
+    tag_attributes.insert("ins", make_str_set(["cite", "datetime"]))
+    tag_attributes.insert("ol", make_str_set(["start"]))
+    tag_attributes.insert("q", make_str_set(["cite"]))
+    tag_attributes.insert("table", make_str_set(["align", "char", "charoff", "summary"]))
+    tag_attributes.insert("tbody", make_str_set(["align", "char", "charoff"]))
+    tag_attributes.insert("td", make_str_set(["align", "char", "charoff", "colspan", "headers", "rowspan"]))
+    tag_attributes.insert("tfoot", make_str_set(["align", "char", "charoff"]))
+    tag_attributes.insert("th", make_str_set(["align", "char", "charoff", "colspan", "headers", "rowspan", "scope"]))
+    tag_attributes.insert("thead", make_str_set(["align", "char", "charoff"]))
+    tag_attributes.insert("tr", make_str_set(["align", "char", "charoff"]))
+    let url_schemes: Set<str> = make_str_set([
+        "bitcoin", "ftp", "ftps", "geo", "http", "https", "im", "irc",
+        "ircs", "magnet", "mailto", "mms", "mx", "news", "nntp",
+        "openpgp4fpr", "sip", "sms", "smsto", "ssh", "tel", "url",
+        "webcal", "wtai", "xmpp",
+    ])
+    Builder {
+        tags: move tags,
+        clean_content_tags: move clean_content_tags,
+        tag_attributes: move tag_attributes,
+        tag_attribute_values: Map.new<str, Map<str, Set<str>>>(),
+        set_tag_attribute_values: Map.new<str, Map<str, str>>(),
+        generic_attributes: move generic_attributes,
+        url_schemes: move url_schemes,
+        url_relative: .PassThrough,
+        link_rel: .Some("noopener noreferrer"),
+        allowed_classes: Map.new<str, Set<str>>(),
+        strip_comments: true,
+        id_prefix: .None,
+        generic_attribute_prefixes: .None,
+        style_properties: .None,
+    }
+}
+
+/// Alias for [[Builder.default]].
+pub fn Builder.new() -> Builder {
+    Builder.default()
+}
+
+/// Creates a [[Builder]] configured with no allowed tags while retaining default
+/// `clean_content_tags` (`script`, `style`) and other safe defaults.
+pub fn Builder.empty() -> Builder {
+    let b: Builder = Builder.default()
+    b.tags = Set.new<str>()
+    b
+}

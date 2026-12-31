@@ -1,0 +1,490 @@
+/// HTML5 character reference decoding, Windows-1252 C1 replacement, and SIMD
+/// `u8x32` byte scanners for zero-allocation fast paths.
+namespace ammonia
+
+// ---------------------------------------------------------------------------
+// SIMD `u8x32` Byte Scanners (Zero Heap Allocations)
+// ---------------------------------------------------------------------------
+
+/// Finds the first index `>= from` containing `<` (`0x3C`), or `bs.len()`.
+@inline
+pub fn scan_first_lt(bs: [u8], from: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    let v_lt: simd<u8, 32> = std.simd.u8x32.splat(0x3Cu8)
+    while i + 32u64 <= n {
+        let chunk: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let mask: u32 = std.simd.boolx32.bitmask(chunk == v_lt)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        if bs[i] == 0x3Cu8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Finds the first index `>= from` containing `<` or `&`, or `bs.len()`.
+@inline
+pub fn scan_first_lt_or_amp(bs: [u8], from: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    let v_lt: simd<u8, 32> = std.simd.u8x32.splat(0x3Cu8)
+    let v_amp: simd<u8, 32> = std.simd.u8x32.splat(0x26u8)
+    while i + 32u64 <= n {
+        let chunk: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let m: simd<bool, 32> = (chunk == v_lt) | (chunk == v_amp)
+        let mask: u32 = std.simd.boolx32.bitmask(m)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x3Cu8 || b == 0x26u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Finds the first byte requiring HTML5 parse/normalize/escape in plain text:
+/// `<`, `>`, `&`, `\0`, `\r`, or `0xC2` (lead byte of U+00A0 NBSP).
+@inline
+pub fn scan_first_plain_stop(bs: [u8], from: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    let v_lt: simd<u8, 32> = std.simd.u8x32.splat(0x3Cu8)
+    let v_gt: simd<u8, 32> = std.simd.u8x32.splat(0x3Eu8)
+    let v_amp: simd<u8, 32> = std.simd.u8x32.splat(0x26u8)
+    let v_nul: simd<u8, 32> = std.simd.u8x32.splat(0x00u8)
+    let v_cr: simd<u8, 32> = std.simd.u8x32.splat(0x0Du8)
+    let v_c2: simd<u8, 32> = std.simd.u8x32.splat(0xC2u8)
+    while i + 32u64 <= n {
+        let c: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let m1: simd<bool, 32> = (c == v_lt) | (c == v_gt) | (c == v_amp)
+        let m2: simd<bool, 32> = (c == v_nul) | (c == v_cr) | (c == v_c2)
+        let mask: u32 = std.simd.boolx32.bitmask(m1 | m2)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x3Cu8 || b == 0x3Eu8 || b == 0x26u8 || b == 0x00u8 || b == 0x0Du8 || b == 0xC2u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Finds the first byte needing escaping in HTML5 serialized text nodes:
+/// `&`, `<`, `>`, or `0xC2` (lead byte of U+00A0 NBSP).
+@inline
+pub fn scan_first_text_escape(bs: [u8], from: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    let v_lt: simd<u8, 32> = std.simd.u8x32.splat(0x3Cu8)
+    let v_gt: simd<u8, 32> = std.simd.u8x32.splat(0x3Eu8)
+    let v_amp: simd<u8, 32> = std.simd.u8x32.splat(0x26u8)
+    let v_c2: simd<u8, 32> = std.simd.u8x32.splat(0xC2u8)
+    while i + 32u64 <= n {
+        let c: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let m: simd<bool, 32> = (c == v_lt) | (c == v_gt) | (c == v_amp) | (c == v_c2)
+        let mask: u32 = std.simd.boolx32.bitmask(m)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x3Cu8 || b == 0x3Eu8 || b == 0x26u8 || b == 0xC2u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Finds the first byte needing escaping in HTML5 double-quoted attribute values:
+/// `&`, `"`, or `0xC2` (lead byte of U+00A0 NBSP).
+@inline
+pub fn scan_first_attr_escape(bs: [u8], from: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    let v_q: simd<u8, 32> = std.simd.u8x32.splat(0x22u8)
+    let v_amp: simd<u8, 32> = std.simd.u8x32.splat(0x26u8)
+    let v_c2: simd<u8, 32> = std.simd.u8x32.splat(0xC2u8)
+    while i + 32u64 <= n {
+        let c: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let m: simd<bool, 32> = (c == v_q) | (c == v_amp) | (c == v_c2)
+        let mask: u32 = std.simd.boolx32.bitmask(m)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x22u8 || b == 0x26u8 || b == 0xC2u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Finds the first byte that stops HTML5 Data state (`<`, `&`, `\0`, `\r`).
+@inline
+pub fn scan_first_data_stop(bs: [u8], from: u64) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    let v_lt: simd<u8, 32> = std.simd.u8x32.splat(0x3Cu8)
+    let v_amp: simd<u8, 32> = std.simd.u8x32.splat(0x26u8)
+    let v_nul: simd<u8, 32> = std.simd.u8x32.splat(0x00u8)
+    let v_cr: simd<u8, 32> = std.simd.u8x32.splat(0x0Du8)
+    while i + 32u64 <= n {
+        let c: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+        let m: simd<bool, 32> = (c == v_lt) | (c == v_amp) | (c == v_nul) | (c == v_cr)
+        let mask: u32 = std.simd.boolx32.bitmask(m)
+        if mask != 0u32 {
+            return i + std.u32.trailing_zeros(mask).to_u64()
+        }
+        i += 32u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 0x3Cu8 || b == 0x26u8 || b == 0x00u8 || b == 0x0Du8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// ASCII Character Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+@inline
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+@inline
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+@inline
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x09u8 || b == 0x0Au8 || b == 0x0Cu8 || b == 0x0Du8 || b == 0x20u8
+}
+
+@inline
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn hex_val(b: u8) -> u32 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        (b - 0x30u8).to_u32()
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        (b - 0x41u8 + 10u8).to_u32()
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        (b - 0x61u8 + 10u8).to_u32()
+    } else {
+        0xFFFFu32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTML5 Numeric & Named Character Reference Decoder (§13.2.5.72)
+// ---------------------------------------------------------------------------
+
+priv const WIN1252_C1: [u32; 32] = [
+    0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+    0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+]
+
+@inline
+priv fn map_numeric_codepoint(cp: u32) -> u32 {
+    if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return 0xFFFDu32
+    }
+    if cp >= 0x80u32 && cp <= 0x9Fu32 {
+        return WIN1252_C1[(cp - 0x80u32).to_u64()]
+    }
+    cp
+}
+
+/// Zero-allocation byte-slice to ASCII string comparison.
+@inline
+pub fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if bs.len() != sb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] != sb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lookup_legacy_entity(name: [u8]) -> u32 {
+    let n: u64 = name.len()
+    if n == 2u64 {
+        if bytes_eq_str(name, "lt") || bytes_eq_str(name, "LT") { return 0x3Cu32 }
+        if bytes_eq_str(name, "gt") || bytes_eq_str(name, "GT") { return 0x3Eu32 }
+        return 0u32
+    }
+    if n == 3u64 {
+        if bytes_eq_str(name, "amp") || bytes_eq_str(name, "AMP") { return 0x26u32 }
+        if bytes_eq_str(name, "reg") || bytes_eq_str(name, "REG") { return 0x00AEu32 }
+        if bytes_eq_str(name, "yen") { return 0x00A5u32 }
+        if bytes_eq_str(name, "uml") { return 0x00A8u32 }
+        if bytes_eq_str(name, "not") { return 0x00ACu32 }
+        if bytes_eq_str(name, "shy") { return 0x00ADu32 }
+        if bytes_eq_str(name, "deg") { return 0x00B0u32 }
+        return 0u32
+    }
+    if n == 4u64 {
+        if bytes_eq_str(name, "quot") || bytes_eq_str(name, "QUOT") { return 0x22u32 }
+        if bytes_eq_str(name, "nbsp") { return 0x00A0u32 }
+        if bytes_eq_str(name, "copy") || bytes_eq_str(name, "COPY") { return 0x00A9u32 }
+        if bytes_eq_str(name, "cent") { return 0x00A2u32 }
+        if bytes_eq_str(name, "sect") { return 0x00A7u32 }
+        if bytes_eq_str(name, "ordf") { return 0x00AAu32 }
+        if bytes_eq_str(name, "macr") { return 0x00AFu32 }
+        if bytes_eq_str(name, "sup2") { return 0x00B2u32 }
+        if bytes_eq_str(name, "sup3") { return 0x00B3u32 }
+        if bytes_eq_str(name, "para") { return 0x00B6u32 }
+        if bytes_eq_str(name, "sup1") { return 0x00B9u32 }
+        if bytes_eq_str(name, "ordm") { return 0x00BAu32 }
+        return 0u32
+    }
+    if n == 5u64 {
+        if bytes_eq_str(name, "iexcl") { return 0x00A1u32 }
+        if bytes_eq_str(name, "pound") { return 0x00A3u32 }
+        if bytes_eq_str(name, "laquo") { return 0x00ABu32 }
+        if bytes_eq_str(name, "acute") { return 0x00B4u32 }
+        if bytes_eq_str(name, "micro") { return 0x00B5u32 }
+        if bytes_eq_str(name, "cedil") { return 0x00B8u32 }
+        if bytes_eq_str(name, "raquo") { return 0x00BBu32 }
+        if bytes_eq_str(name, "times") { return 0x00D7u32 }
+        return 0u32
+    }
+    if n == 6u64 {
+        if bytes_eq_str(name, "curren") { return 0x00A4u32 }
+        if bytes_eq_str(name, "brvbar") { return 0x00A6u32 }
+        if bytes_eq_str(name, "plusmn") { return 0x00B1u32 }
+        if bytes_eq_str(name, "middot") { return 0x00B7u32 }
+        if bytes_eq_str(name, "frac14") { return 0x00BCu32 }
+        if bytes_eq_str(name, "frac12") { return 0x00BDu32 }
+        if bytes_eq_str(name, "frac34") { return 0x00BEu32 }
+        if bytes_eq_str(name, "iquest") { return 0x00BFu32 }
+        if bytes_eq_str(name, "divide") { return 0x00F7u32 }
+        return 0u32
+    }
+    0u32
+}
+
+priv fn lookup_named_entity_semi(name: [u8]) -> u32 {
+    let leg: u32 = lookup_legacy_entity(name)
+    if leg != 0u32 {
+        return leg
+    }
+    let n: u64 = name.len()
+    if n == 2u64 {
+        if bytes_eq_str(name, "ne") { return 0x2260u32 }
+        if bytes_eq_str(name, "le") { return 0x2264u32 }
+        if bytes_eq_str(name, "ge") { return 0x2265u32 }
+        return 0u32
+    }
+    if n == 3u64 {
+        if bytes_eq_str(name, "Tab") { return 0x09u32 }
+        if bytes_eq_str(name, "num") { return 0x23u32 }
+        if bytes_eq_str(name, "ast") { return 0x2Au32 }
+        if bytes_eq_str(name, "sol") { return 0x2Fu32 }
+        if bytes_eq_str(name, "Hat") { return 0x5Eu32 }
+        if bytes_eq_str(name, "zwj") { return 0x200Du32 }
+        return 0u32
+    }
+    if n == 4u64 {
+        if bytes_eq_str(name, "apos") { return 0x27u32 }
+        if bytes_eq_str(name, "excl") { return 0x21u32 }
+        if bytes_eq_str(name, "lpar") { return 0x28u32 }
+        if bytes_eq_str(name, "rpar") { return 0x29u32 }
+        if bytes_eq_str(name, "plus") { return 0x2Bu32 }
+        if bytes_eq_str(name, "semi") { return 0x3Bu32 }
+        if bytes_eq_str(name, "lsqb") { return 0x5Bu32 }
+        if bytes_eq_str(name, "bsol") { return 0x5Cu32 }
+        if bytes_eq_str(name, "rsqb") { return 0x5Du32 }
+        if bytes_eq_str(name, "lcub") { return 0x7Bu32 }
+        if bytes_eq_str(name, "rcub") { return 0x7Du32 }
+        if bytes_eq_str(name, "ensp") { return 0x2002u32 }
+        if bytes_eq_str(name, "emsp") { return 0x2003u32 }
+        if bytes_eq_str(name, "zwnj") { return 0x200Cu32 }
+        if bytes_eq_str(name, "bull") { return 0x2022u32 }
+        if bytes_eq_str(name, "euro") { return 0x20ACu32 }
+        if bytes_eq_str(name, "larr") { return 0x2190u32 }
+        if bytes_eq_str(name, "uarr") { return 0x2191u32 }
+        if bytes_eq_str(name, "rarr") { return 0x2192u32 }
+        if bytes_eq_str(name, "darr") { return 0x2193u32 }
+        if bytes_eq_str(name, "harr") { return 0x2194u32 }
+        return 0u32
+    }
+    if n == 5u64 {
+        if bytes_eq_str(name, "comma") { return 0x2Cu32 }
+        if bytes_eq_str(name, "colon") { return 0x3Au32 }
+        if bytes_eq_str(name, "quest") { return 0x3Fu32 }
+        if bytes_eq_str(name, "grave") { return 0x60u32 }
+        if bytes_eq_str(name, "ndash") { return 0x2013u32 }
+        if bytes_eq_str(name, "mdash") { return 0x2014u32 }
+        if bytes_eq_str(name, "lsquo") { return 0x2018u32 }
+        if bytes_eq_str(name, "rsquo") { return 0x2019u32 }
+        if bytes_eq_str(name, "sbquo") { return 0x201Au32 }
+        if bytes_eq_str(name, "ldquo") { return 0x201Cu32 }
+        if bytes_eq_str(name, "rdquo") { return 0x201Du32 }
+        if bytes_eq_str(name, "bdquo") { return 0x201Eu32 }
+        if bytes_eq_str(name, "prime") { return 0x2032u32 }
+        if bytes_eq_str(name, "Prime") { return 0x2033u32 }
+        if bytes_eq_str(name, "trade") || bytes_eq_str(name, "TRADE") { return 0x2122u32 }
+        if bytes_eq_str(name, "minus") { return 0x2212u32 }
+        if bytes_eq_str(name, "infin") { return 0x221Eu32 }
+        return 0u32
+    }
+    if n == 6u64 {
+        if bytes_eq_str(name, "dollar") { return 0x24u32 }
+        if bytes_eq_str(name, "percnt") { return 0x25u32 }
+        if bytes_eq_str(name, "period") { return 0x2Eu32 }
+        if bytes_eq_str(name, "equals") { return 0x3Du32 }
+        if bytes_eq_str(name, "commat") { return 0x40u32 }
+        if bytes_eq_str(name, "lowbar") { return 0x5Fu32 }
+        if bytes_eq_str(name, "verbar") { return 0x7Cu32 }
+        if bytes_eq_str(name, "thinsp") { return 0x2009u32 }
+        if bytes_eq_str(name, "dagger") { return 0x2020u32 }
+        if bytes_eq_str(name, "Dagger") { return 0x2021u32 }
+        if bytes_eq_str(name, "hellip") { return 0x2026u32 }
+        if bytes_eq_str(name, "permil") { return 0x2030u32 }
+        if bytes_eq_str(name, "lsaquo") { return 0x2039u32 }
+        if bytes_eq_str(name, "rsaquo") { return 0x203Au32 }
+        return 0u32
+    }
+    if bytes_eq_str(name, "NewLine") { return 0x0Au32 }
+    if bytes_eq_str(name, "NonBreakingSpace") { return 0x00A0u32 }
+    0u32
+}
+
+/// Decodes a character reference starting at `bs[start] == '&'` into `out`,
+/// returning the byte index immediately after the consumed reference.
+/// Handles HTML5 numeric decimal/hex (with or without `;`), Windows-1252 C1
+/// replacement, and named character references with attribute-mode rules.
+pub fn decode_char_ref(bs: [u8], start: u64, in_attr: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n: u64 = bs.len()
+    if start + 1u64 >= n {
+        out.push_byte(0x26u8)
+        return start + 1u64
+    }
+    let next: u8 = bs[start + 1u64]
+    if next == 0x23u8 {
+        // Numeric character reference: &#... or &#x... / &#X...
+        let p: u64 = start + 2u64
+        if p >= n {
+            out.push_byte(0x26u8)
+            return start + 1u64
+        }
+        let is_hex: bool = bs[p] == 0x78u8 || bs[p] == 0x58u8
+        if is_hex {
+            p += 1u64
+        }
+        let dstart: u64 = p
+        let val: u32 = 0u32
+        if is_hex {
+            while p < n {
+                let d: u32 = hex_val(bs[p])
+                if d == 0xFFFFu32 {
+                    break
+                }
+                if val < 0x110000u32 {
+                    val = val * 16u32 + d
+                }
+                p += 1u64
+            }
+        } else {
+            while p < n && is_ascii_digit(bs[p]) {
+                let d: u32 = (bs[p] - 0x30u8).to_u32()
+                if val < 0x110000u32 {
+                    val = val * 10u32 + d
+                }
+                p += 1u64
+            }
+        }
+        if p == dstart {
+            out.push_byte(0x26u8)
+            return start + 1u64
+        }
+        if p < n && bs[p] == 0x3Bu8 {
+            p += 1u64
+        }
+        let cp: u32 = map_numeric_codepoint(val)
+        let _ = out.push_scalar(cp)
+        return p
+    }
+    if is_ascii_alpha(next) {
+        let p: u64 = start + 1u64
+        let limit: u64 = if start + 33u64 < n { start + 33u64 } else { n }
+        while p < limit && is_ascii_alnum(bs[p]) {
+            p += 1u64
+        }
+        let has_semi: bool = p < n && bs[p] == 0x3Bu8
+        let name: [u8] = bs[start + 1u64..p]
+        if has_semi {
+            let cp: u32 = lookup_named_entity_semi(name)
+            if cp != 0u32 {
+                let _ = out.push_scalar(cp)
+                return p + 1u64
+            }
+        }
+        // HTML5 legacy prefix match (without trailing semicolon):
+        // Check longest prefix in `name` (in attr mode, disallowed if followed by alnum or `=`).
+        let k: u64 = p
+        while k > start + 1u64 {
+            let sub: [u8] = bs[start + 1u64..k]
+            let cp: u32 = lookup_legacy_entity(sub)
+            if cp != 0u32 {
+                if in_attr && k < n && (bs[k] == 0x3Du8 || is_ascii_alnum(bs[k])) {
+                    out.push_byte(0x26u8)
+                    return start + 1u64
+                }
+                let _ = out.push_scalar(cp)
+                return k
+            }
+            k -= 1u64
+        }
+    }
+    out.push_byte(0x26u8)
+    start + 1u64
+}

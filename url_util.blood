@@ -1,0 +1,460 @@
+/// URL policy (`UrlRelative`), zero-allocation URL scheme validation,
+/// URL attribute classification, and HTML5 `srcset` parser matching `ammonia 4.2.8`.
+namespace ammonia
+
+// ---------------------------------------------------------------------------
+// UrlRelative Policy
+// ---------------------------------------------------------------------------
+
+/// Policy for relative URLs (URLs that do not specify a scheme).
+pub enum UrlRelative {
+    /// Strip relative URLs from URL attributes.
+    Deny,
+    /// Pass relative URLs through unchanged.
+    PassThrough,
+    /// Resolve relative URLs against a base URL.
+    RewriteWithBase(std.url.Url),
+    /// Resolve relative and root-relative URLs inside a root URL + current path.
+    RewriteWithRoot { root: std.url.Url, path: str },
+}
+
+/// Clones a [[UrlRelative]] value.
+pub fn UrlRelative.clone_policy(p: UrlRelative) -> UrlRelative {
+    match p {
+        .Deny => .Deny,
+        .PassThrough => .PassThrough,
+        .RewriteWithBase(u) => .RewriteWithBase(u.clone()),
+        .RewriteWithRoot { root, path } => .RewriteWithRoot { root: root.clone(), path: path.clone() },
+    }
+}
+
+/// Evaluates a relative URL according to policy, returning `.None` to drop the attribute.
+pub fn UrlRelative.evaluate(p: UrlRelative, url: str) -> Option<str> from {} {
+    match p {
+        .Deny => .None,
+        .PassThrough => .Some(url.clone()),
+        .RewriteWithBase(base) => {
+            match try base.resolve(url) {
+                .Ok(resolved) => .Some(resolved.href()),
+                .Err(_) => .None,
+            }
+        },
+        .RewriteWithRoot { root, path } => {
+            let bs: [u8] = url
+            let res: Result<std.url.Url, std.Malformed> = if bs.len() >= 2u64 && bs[0u64] == 0x2Fu8 && bs[1u64] == 0x2Fu8 {
+                try root.resolve(url)
+            } else if bs.len() == 1u64 && bs[0u64] == 0x2Fu8 {
+                try root.resolve(".")
+            } else if bs.len() >= 1u64 && bs[0u64] == 0x2Fu8 {
+                try root.resolve(url[1u64..bs.len()])
+            } else {
+                match try root.resolve(path) {
+                    .Ok(mid) => try mid.resolve(url),
+                    .Err(e) => .Err(e),
+                }
+            }
+            match res {
+                .Ok(resolved) => .Some(resolved.href()),
+                .Err(_) => .None,
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation URL Scheme Extraction & Classification
+// ---------------------------------------------------------------------------
+
+/// Scans a WHATWG URL scheme (stripping leading/trailing C0+space and skipping
+/// ASCII tab/LF/CR) into `scheme_out`. Returns the scheme length (> 0) if a
+/// valid scheme followed by `:` was found, or `0` if the URL has no scheme
+/// (relative URL) or scheme > 64 bytes.
+/// Zero heap allocations!
+@inline
+pub fn extract_url_scheme_buf(bs: [u8], mut scheme_out: [u8; 64]) -> u64 {
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    while start < n && bs[start] <= 0x20u8 {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && bs[end - 1u64] <= 0x20u8 {
+        end -= 1u64
+    }
+    if start >= end {
+        return 0u64
+    }
+    let i: u64 = start
+    let slen: u64 = 0u64
+    while i < end {
+        let b: u8 = bs[i]
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            i += 1u64
+            continue
+        }
+        if slen == 0u64 {
+            if !is_ascii_alpha(b) {
+                return 0u64
+            }
+            scheme_out[0u64] = ascii_lower_byte(b)
+            slen = 1u64
+            i += 1u64
+            continue
+        }
+        if b == 0x3Au8 {
+            return slen
+        }
+        if is_ascii_alnum(b) || b == 0x2Bu8 || b == 0x2Du8 || b == 0x2Eu8 {
+            if slen >= 64u64 {
+                return 0u64
+            }
+            scheme_out[slen] = ascii_lower_byte(b)
+            slen += 1u64
+            i += 1u64
+            continue
+        }
+        return 0u64
+    }
+    0u64
+}
+
+/// Checks with **zero heap allocations** whether `url` has an allowed URL scheme
+/// in `schemes` (or is a relative URL with no scheme).
+/// Strips leading/trailing ASCII controls `0x00..=0x20` and internal TAB/LF/CR
+/// before matching the lowercased scheme against `schemes`.
+pub fn is_safe_url_scheme(url: str, schemes: Set<str>) -> bool {
+    let bs: [u8] = url
+    let buf: [u8; 64] = [0u8; 64]
+    let slen: u64 = extract_url_scheme_buf(bs, mut buf)
+    if slen == 0u64 {
+        return true
+    }
+    schemes.contains_bytes(buf[0u64..slen])
+}
+
+/// Returns `true` if `url` has no explicit URL scheme (i.e. `RelativeUrlWithoutBase`).
+pub fn is_url_relative(url: str) -> bool {
+    let bs: [u8] = url
+    let buf: [u8; 64] = [0u8; 64]
+    extract_url_scheme_buf(bs, mut buf) == 0u64
+}
+
+/// Strips WHATWG leading/trailing C0+space and internal TAB/LF/CR when present,
+/// then validates with `std.url.parse_view` (zero allocations for clean URLs).
+priv fn validate_url_syntax(url: str) -> bool {
+    let bs: [u8] = url
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    while start < n && bs[start] <= 0x20u8 {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && bs[end - 1u64] <= 0x20u8 {
+        end -= 1u64
+    }
+    if start >= end {
+        return false
+    }
+    let has_tab_nl: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bs[i]
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            has_tab_nl = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_tab_nl {
+        let trimmed: view str = url[start..end]
+        return match try std.url.parse_view(trimmed) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let j: u64 = start
+    while j < end {
+        let b: u8 = bs[j]
+        if b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 {
+            buf.push_byte(b)
+        }
+        j += 1u64
+    }
+    let clean_s: str = buf.into_str_lossy()
+    match try std.url.parse_view(clean_s) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Validates a URL attribute value against `url_schemes` and `url_relative`,
+/// matching `ammonia 4.2.8` (`Url::parse` + scheme allowlist + relative check).
+pub fn is_url_allowed(url: str, schemes: Set<str>, url_relative: UrlRelative) -> bool {
+    let bs: [u8] = url
+    let buf: [u8; 64] = [0u8; 64]
+    let slen: u64 = extract_url_scheme_buf(bs, mut buf)
+    if slen == 0u64 {
+        return !(url_relative is .Deny)
+    }
+    if !schemes.contains_bytes(buf[0u64..slen]) {
+        return false
+    }
+    validate_url_syntax(url)
+}
+
+/// Zero-overhead default-policy URL check (uses static default scheme table and `PassThrough`).
+pub fn is_default_url_allowed(url: str) -> bool {
+    let bs: [u8] = url
+    let buf: [u8; 64] = [0u8; 64]
+    let slen: u64 = extract_url_scheme_buf(bs, mut buf)
+    if slen == 0u64 {
+        return true
+    }
+    if !is_default_url_scheme_bytes(buf[0u64..slen]) {
+        return false
+    }
+    validate_url_syntax(url)
+}
+
+/// Determines whether `(ns, element, attr)` is a URL-bearing attribute,
+/// matching `ammonia 4.2.8`'s `is_url_attr`.
+pub fn is_url_attr(ns: Namespace, element: str, attr: str) -> bool {
+    let is_anim: bool = is_svg_animation_tag_name(ns, element)
+    if !is_anim && (attr == "href" || attr == "xlink:href") {
+        return true
+    }
+    if attr == "src" || attr == "srcset" {
+        return true
+    }
+    if attr == "background" || attr == "table" || attr == "thead" || attr == "tbody"
+        || attr == "tfoot" || attr == "tr" || attr == "td" || attr == "th"
+    {
+        return true
+    }
+    if element == "form" && attr == "action" { return true }
+    if element == "object" && attr == "data" { return true }
+    if (element == "button" || element == "input") && attr == "formaction" { return true }
+    if element == "a" && attr == "ping" { return true }
+    if element == "video" && attr == "poster" { return true }
+    if (element == "blockquote" || element == "q" || element == "ins" || element == "del") && attr == "cite" {
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// HTML5 `srcset` Attribute Parser (port of `src/srcset.rs`)
+// ---------------------------------------------------------------------------
+
+/// A single candidate image source parsed from an HTML `srcset` attribute.
+pub struct ImageSource {
+    pub url: str,
+    pub width: Option<u64>,
+    pub density: Option<str>,
+}
+
+@derive(Copy, Eq)
+priv enum SrcsetState {
+    InDescriptor,
+    AfterDescriptor,
+    InParens,
+}
+
+priv fn parse_nonneg_u64_strict(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    if bs.len() == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let v: u64 = 0u64
+    while i < bs.len() {
+        let b: u8 = bs[i]
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        if v > 1_844_674_407_370_955_161u64 {
+            return .None
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        v = v * 10u64 + d
+        i += 1u64
+    }
+    .Some(v)
+}
+
+priv fn is_valid_nonneg_float(s: str) -> Option<str> from {} {
+    let bs: [u8] = s
+    if bs.len() == 0u64 {
+        return .None
+    }
+    if bs[0u64] == 0x2Du8 {
+        return .None
+    }
+    match try std.num.parse_f64(s) {
+        .Ok(f) => {
+            if f >= 0.0f64 {
+                // Format identically to Rust f64 Display for common integer/decimal values
+                let i_val: u64 = f.to_u64()
+                if i_val.to_f64() == f {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+                    b.push_u64(i_val)
+                    .Some(b.into_str() ?? s.clone())
+                } else {
+                    .Some(s.clone())
+                }
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Parses an HTML `srcset` attribute according to WHATWG §4.8.4.2.1.
+pub fn parse_srcset(input: str) -> Vec<ImageSource> {
+    let bs: [u8] = input
+    let n: u64 = bs.len()
+    let pos: u64 = 0u64
+    let candidates: Vec<ImageSource> = Vec.new<ImageSource>()
+
+    while true {
+        while pos < n && (is_ascii_ws(bs[pos]) || bs[pos] == 0x2Cu8) {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let ustart: u64 = pos
+        while pos < n && !is_ascii_ws(bs[pos]) {
+            pos += 1u64
+        }
+        let uend: u64 = pos
+        let descriptors: Vec<str> = Vec.new<str>()
+        if uend > ustart && bs[uend - 1u64] == 0x2Cu8 {
+            while uend > ustart && bs[uend - 1u64] == 0x2Cu8 {
+                uend -= 1u64
+            }
+        } else {
+            while pos < n && is_ascii_ws(bs[pos]) {
+                pos += 1u64
+            }
+            let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+            let state: SrcsetState = .InDescriptor
+            while true {
+                match state {
+                    .InDescriptor => {
+                        if pos >= n {
+                            if !cur.is_empty() {
+                                descriptors.push(cur.into_str_lossy())
+                                cur = std.bytes.Bytes.new()
+                            }
+                            break
+                        }
+                        let b: u8 = bs[pos]
+                        pos += 1u64
+                        if is_ascii_ws(b) {
+                            if !cur.is_empty() {
+                                descriptors.push(cur.into_str_lossy())
+                                cur = std.bytes.Bytes.new()
+                            }
+                            state = .AfterDescriptor
+                        } else if b == 0x2Cu8 {
+                            if !cur.is_empty() {
+                                descriptors.push(cur.into_str_lossy())
+                                cur = std.bytes.Bytes.new()
+                            }
+                            break
+                        } else if b == 0x28u8 {
+                            cur.push_byte(b)
+                            state = .InParens
+                        } else {
+                            cur.push_byte(b)
+                        }
+                    },
+                    .InParens => {
+                        if pos >= n {
+                            descriptors.push(cur.into_str_lossy())
+                            cur = std.bytes.Bytes.new()
+                            break
+                        }
+                        let b: u8 = bs[pos]
+                        pos += 1u64
+                        cur.push_byte(b)
+                        if b == 0x29u8 {
+                            state = .InDescriptor
+                        }
+                    },
+                    .AfterDescriptor => {
+                        if pos >= n {
+                            break
+                        }
+                        if is_ascii_ws(bs[pos]) {
+                            pos += 1u64
+                        } else {
+                            state = .InDescriptor
+                        }
+                    },
+                }
+            }
+        }
+        let has_err: bool = false
+        let width: Option<u64> = .None
+        let density: Option<str> = .None
+        let future_h: Option<u64> = .None
+        let di: u64 = 0u64
+        while di < descriptors.len() {
+            let d: str = descriptors[di].clone()
+            let dbs: [u8] = d
+            let dlen: u64 = dbs.len()
+            if dlen >= 2u64 && dbs[dlen - 1u64] == 0x77u8 {
+                let num_s: view str = d[0u64..dlen - 1u64]
+                match parse_nonneg_u64_strict(num_s) {
+                    .Some(w) => {
+                        if width.is_some() || density.is_some() || w == 0u64 {
+                            has_err = true
+                        } else {
+                            width = .Some(w)
+                        }
+                    },
+                    .None => { has_err = true },
+                }
+            } else if dlen >= 2u64 && dbs[dlen - 1u64] == 0x78u8 {
+                let num_owned: str = d[0u64..dlen - 1u64].clone()
+                match is_valid_nonneg_float(num_owned) {
+                    .Some(fs) => {
+                        if width.is_some() || density.is_some() || future_h.is_some() {
+                            has_err = true
+                        } else {
+                            density = .Some(move fs)
+                        }
+                    },
+                    .None => { has_err = true },
+                }
+            } else if dlen >= 2u64 && dbs[dlen - 1u64] == 0x68u8 {
+                let num_s: view str = d[0u64..dlen - 1u64]
+                match parse_nonneg_u64_strict(num_s) {
+                    .Some(h) => {
+                        if future_h.is_some() || density.is_some() || h == 0u64 {
+                            has_err = true
+                        } else {
+                            future_h = .Some(h)
+                        }
+                    },
+                    .None => { has_err = true },
+                }
+            } else {
+                has_err = true
+            }
+            di += 1u64
+        }
+        if future_h.is_some() && width.is_none() {
+            has_err = true
+        }
+        if !has_err {
+            let ustr: str = input[ustart..uend].clone()
+            candidates.push(ImageSource { url: move ustr, width: width, density: move density })
+        }
+    }
+    candidates
+}

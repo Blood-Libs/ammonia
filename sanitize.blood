@@ -1,0 +1,211 @@
+/// Core DOM scrubbing, mXSS namespace guards, and default-policy `clean` / `clean_into`.
+namespace ammonia
+
+/// Returns `true` if `node` has an ancestor `<tag>` in the HTML namespace.
+pub fn is_within_html_tag(dom: Dom, node: u32, tag: str) -> bool {
+    let cur: u32 = dom.nodes[node.to_u64()].parent
+    while cur != NO_NODE && cur != 0u32 {
+        let ci: u64 = cur.to_u64()
+        if (dom.nodes[ci].kind is .Element) && (dom.nodes[ci].ns is .Html) && dom.nodes[ci].tag == tag {
+            return true
+        }
+        cur = dom.nodes[ci].parent
+    }
+    false
+}
+
+/// Guards against namespace-confusion mXSS by ensuring `child`'s namespace
+/// is reachable from `parent` under HTML5 parsing rules.
+pub fn check_expected_namespace(dom: Dom, parent: u32, child: u32) -> bool {
+    let pi: u64 = parent.to_u64()
+    let ci: u64 = child.to_u64()
+    if !(dom.nodes[ci].kind is .Element) {
+        return true
+    }
+    let pns: Namespace = dom.nodes[pi].ns
+    let cns: Namespace = dom.nodes[ci].ns
+    let ctag: view str = dom.nodes[ci].tag
+    let ptag: view str = dom.nodes[pi].tag
+
+    if (pns is .Html) && (cns is .Svg) {
+        return ctag == "svg"
+    }
+    if (pns is .Html) && (cns is .MathMl) {
+        return ctag == "math"
+    }
+    if (pns is .MathMl) && !(cns is .MathMl) {
+        if ptag == "annotation-xml" {
+            if cns is .Html {
+                let enc_count: u64 = 0u64
+                let ai: u64 = 0u64
+                while ai < dom.nodes[pi].attrs.len() {
+                    if dom.nodes[pi].attrs[ai].name == "encoding" {
+                        let ev: view str = dom.nodes[pi].attrs[ai].value
+                        if ev != "text/html" && ev != "application/xhtml+xml" {
+                            return false
+                        }
+                        enc_count += 1u64
+                    }
+                    ai += 1u64
+                }
+                return enc_count == 1u64 && is_html_tag(ctag)
+            }
+            return (cns is .Svg) && ctag == "svg"
+        }
+        if ptag == "mi" || ptag == "mo" || ptag == "mn" || ptag == "ms" || ptag == "mtext" {
+            if cns is .Html { return is_html_tag(ctag) }
+            if cns is .Svg { return ctag == "svg" }
+            return false
+        }
+        return false
+    }
+    if (pns is .Svg) && !(cns is .Svg) {
+        if ptag == "foreignObject" {
+            if cns is .Html { return is_html_tag(ctag) }
+            if cns is .MathMl { return ctag == "math" }
+            return false
+        }
+        return false
+    }
+    if cns is .Svg { return is_svg_tag(ctag) }
+    if cns is .MathMl { return is_mathml_tag(ctag) }
+    if cns is .Html { return is_html_tag(ctag) }
+    pns == cns
+}
+
+/// Checks a single attribute under the static default `ammonia 4.2.8` policy.
+priv fn default_attr_allowed(ns: Namespace, tag: str, attr_name: str, attr_val: str) -> bool {
+    if !is_default_generic_attr(attr_name) && !is_default_tag_attr(tag, attr_name) {
+        return false
+    }
+    if attr_name == "srcset" {
+        let srcs: Vec<ImageSource> = parse_srcset(attr_val)
+        let i: u64 = 0u64
+        while i < srcs.len() {
+            if !is_default_url_allowed(srcs[i].url) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    if attr_name == "ping" {
+        let bs: [u8] = attr_val
+        let p: u64 = 0u64
+        while p < bs.len() {
+            while p < bs.len() && is_ascii_ws(bs[p]) { p += 1u64 }
+            if p >= bs.len() { break }
+            let s: u64 = p
+            while p < bs.len() && !is_ascii_ws(bs[p]) { p += 1u64 }
+            if !is_default_url_allowed(attr_val[s..p]) {
+                return false
+            }
+        }
+        return true
+    }
+    if is_url_attr(ns, tag, attr_name) {
+        return is_default_url_allowed(attr_val)
+    }
+    true
+}
+
+/// Filters element attributes in place preserving order under the default policy.
+priv fn scrub_attrs_default(mut dom: Dom, node: u32) {
+    let ni: u64 = node.to_u64()
+    let ns: Namespace = dom.nodes[ni].ns
+    let tag: str = dom.nodes[ni].tag.clone()
+    let len: u64 = dom.nodes[ni].attrs.len()
+    let all_keep: bool = true
+    let i: u64 = 0u64
+    while i < len {
+        if !default_attr_allowed(ns, tag, dom.nodes[ni].attrs[i].name, dom.nodes[ni].attrs[i].value) {
+            all_keep = false
+            break
+        }
+        i += 1u64
+    }
+    if !all_keep {
+        let kept: Vec<Attr> = Vec.with_capacity<Attr>(len)
+        let old: Vec<Attr> = std.mem.replace(mut dom.nodes[ni].attrs, Vec.new<Attr>())
+        let j: u64 = 0u64
+        while j < old.len() {
+            if default_attr_allowed(ns, tag, old[j].name, old[j].value) {
+                kept.push(Attr { name: old[j].name.clone(), value: old[j].value.clone() })
+            }
+            j += 1u64
+        }
+        dom.nodes[ni].attrs = move kept
+    }
+    if tag == "a" {
+        dom.nodes[ni].attrs.push(Attr { name: "rel", value: "noopener noreferrer" })
+    }
+}
+
+/// Scrubs `dom` in place using the static default `ammonia 4.2.8` policy.
+pub fn scrub_dom_default(mut dom: Dom) {
+    let stack: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    dom.detach_children_rev(0u32, mut stack)
+
+    while !stack.is_empty() {
+        let node: u32 = match try stack.pop() {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        let ni: u64 = node.to_u64()
+        if (dom.nodes[ni].kind is .Element) && (dom.nodes[ni].ns is .Html)
+            && dom.nodes[ni].tag == "selectedcontent" && is_within_html_tag(dom, node, "select")
+        {
+            dom.clear_children(node)
+        }
+        let parent: u32 = dom.nodes[ni].parent
+        dom.nodes[ni].parent = NO_NODE
+
+        let pass: bool = match dom.nodes[ni].kind {
+            .Text => true,
+            .Comment | .Doctype | .Root => false,
+            .Element => {
+                if is_default_tag(dom.nodes[ni].tag) {
+                    scrub_attrs_default(mut dom, node)
+                    true
+                } else {
+                    false
+                }
+            },
+        }
+        let drop_subtree: bool = ((dom.nodes[ni].kind is .Element) && is_default_clean_content_tag(dom.nodes[ni].tag))
+            || !check_expected_namespace(dom, parent, node)
+        if drop_subtree {
+            continue
+        }
+        if pass {
+            dom.append_child(parent, node)
+        } else {
+            dom.reparent_children(node, parent)
+        }
+        dom.detach_children_rev(node, mut stack)
+    }
+}
+
+/// Sanitizes `src` using the default `ammonia 4.2.8` policy directly into `out`.
+/// Takes a zero-allocation SIMD `u8x32` fast path when `src` is plain text.
+pub fn clean_into(src: str, mut out: std.bytes.Bytes) {
+    let bs: [u8] = src
+    if is_plain_text_fast(bs) {
+        out.push_bytes(bs)
+        return
+    }
+    let dom: Dom = parse_fragment_html(src)
+    scrub_dom_default(mut dom)
+    serialize_dom_into(dom, mut out)
+}
+
+/// Sanitizes an HTML fragment using the default `ammonia 4.2.8` policy.
+pub fn clean(src: str) -> str {
+    let bs: [u8] = src
+    if is_plain_text_fast(bs) {
+        return src.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    clean_into(src, mut out)
+    out.into_str_lossy()
+}

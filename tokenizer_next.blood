@@ -1,0 +1,266 @@
+/// Token emission (`HtmlLexer.next_token`) and zero-allocation `is_html` scanner.
+namespace ammonia
+
+priv fn scan_tag(bs: [u8], name_start: u64, is_end: bool) -> (Token, u64) {
+    let n: u64 = bs.len()
+    let p: u64 = name_start
+    while p < n && !is_tag_delim(bs[p]) {
+        p += 1u64
+    }
+    let name_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p - name_start)
+    push_lower_ascii_bytes(bs, name_start, p, mut name_buf)
+    let tag_name: str = name_buf.into_str_lossy()
+    let attrs: Vec<Attr> = Vec.new<Attr>()
+    let self_closing: bool = false
+
+    while p < n {
+        while p < n && is_ascii_ws(bs[p]) {
+            p += 1u64
+        }
+        if p >= n {
+            return (.Eof, n)
+        }
+        let b: u8 = bs[p]
+        if b == 0x3Eu8 {
+            p += 1u64
+            if is_end {
+                return (.EndTag(move tag_name), p)
+            }
+            return (.StartTag { name: move tag_name, attrs: move attrs, self_closing: self_closing }, p)
+        }
+        if b == 0x2Fu8 {
+            p += 1u64
+            if p < n && bs[p] == 0x3Eu8 {
+                self_closing = true
+                p += 1u64
+                if is_end {
+                    return (.EndTag(move tag_name), p)
+                }
+                return (.StartTag { name: move tag_name, attrs: move attrs, self_closing: self_closing }, p)
+            }
+            continue
+        }
+        let astart: u64 = p
+        while p < n {
+            let ab: u8 = bs[p]
+            if is_ascii_ws(ab) || ab == 0x3Du8 || ab == 0x2Fu8 || ab == 0x3Eu8 {
+                break
+            }
+            p += 1u64
+        }
+        let aname_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p - astart)
+        push_lower_ascii_bytes(bs, astart, p, mut aname_buf)
+        let aname: str = aname_buf.into_str_lossy()
+        while p < n && is_ascii_ws(bs[p]) {
+            p += 1u64
+        }
+        let aval: str = ""
+        if p < n && bs[p] == 0x3Du8 {
+            let (v, next_p) = scan_attr_value(bs, p + 1u64)
+            aval = move v
+            p = next_p
+        }
+        if !is_end && !aname.is_empty() && !has_attr_name(attrs, aname) {
+            attrs.push(Attr { name: move aname, value: move aval })
+        }
+    }
+    (.Eof, n)
+}
+
+priv fn scan_raw_body(mut lex: HtmlLexer, bs: [u8], decode_entities: bool, is_script: bool) -> Token {
+    let n: u64 = bs.len()
+    let p: u64 = lex.pos
+    if p >= n {
+        return .Eof
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let end_len: u64 = lex.end_tag.len()
+    let in_comment: bool = false
+    while p < n {
+        if is_script && !in_comment && p + 3u64 < n && bs[p] == 0x3Cu8
+            && bs[p + 1u64] == 0x21u8 && bs[p + 2u64] == 0x2Du8 && bs[p + 3u64] == 0x2Du8
+        {
+            in_comment = true
+            buf.push_bytes(bs[p..p + 4u64])
+            p += 4u64
+            continue
+        }
+        if is_script && in_comment && p + 2u64 < n && bs[p] == 0x2Du8
+            && bs[p + 1u64] == 0x2Du8 && bs[p + 2u64] == 0x3Eu8
+        {
+            in_comment = false
+            buf.push_bytes(bs[p..p + 3u64])
+            p += 3u64
+            continue
+        }
+        if bs[p] == 0x3Cu8 && p + 2u64 + end_len <= n && bs[p + 1u64] == 0x2Fu8
+            && matches_ascii_ci_at(bs, p + 2u64, lex.end_tag)
+        {
+            let after: u64 = p + 2u64 + end_len
+            if after < n && is_tag_delim(bs[after]) {
+                lex.pos = p
+                lex.mode = .Normal
+                if !buf.is_empty() {
+                    return .Text(buf.into_str_lossy())
+                }
+                return lex.next_token(bs)
+            }
+        }
+        let b: u8 = bs[p]
+        if decode_entities && b == 0x26u8 {
+            p = decode_char_ref(bs, p, false, mut buf)
+        } else if b == 0u8 {
+            let _ = buf.push_scalar(0xFFFDu32)
+            p += 1u64
+        } else if b == 0x0Du8 {
+            buf.push_byte(0x0Au8)
+            p += if p + 1u64 < n && bs[p + 1u64] == 0x0Au8 { 2u64 } else { 1u64 }
+        } else {
+            buf.push_byte(b)
+            p += 1u64
+        }
+    }
+    lex.pos = n
+    lex.mode = .Normal
+    if buf.is_empty() { .Eof } else { .Text(buf.into_str_lossy()) }
+}
+
+priv fn scan_normal_text(mut lex: HtmlLexer, bs: [u8]) -> Token {
+    let n: u64 = bs.len()
+    let p: u64 = lex.pos
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p < n {
+        let stop: u64 = scan_first_data_stop(bs, p)
+        if stop > p {
+            buf.push_bytes(bs[p..stop])
+            p = stop
+        }
+        if p >= n {
+            break
+        }
+        let b: u8 = bs[p]
+        if b == 0x3Cu8 {
+            if p + 1u64 >= n {
+                buf.push_byte(0x3Cu8)
+                p += 1u64
+                break
+            }
+            let nb: u8 = bs[p + 1u64]
+            if is_ascii_alpha(nb) || nb == 0x2Fu8 || nb == 0x21u8 || nb == 0x3Fu8 {
+                break
+            }
+            buf.push_byte(0x3Cu8)
+            p += 1u64
+        } else if b == 0x26u8 {
+            p = decode_char_ref(bs, p, false, mut buf)
+        } else if b == 0u8 {
+            // HTML5 InBody ignores U+0000 character tokens.
+            p += 1u64
+        } else {
+            buf.push_byte(0x0Au8)
+            p += if p + 1u64 < n && bs[p + 1u64] == 0x0Au8 { 2u64 } else { 1u64 }
+        }
+    }
+    lex.pos = p
+    .Text(buf.into_str_lossy())
+}
+
+/// Advances the lexer and returns the next HTML token.
+pub fn HtmlLexer.next_token(mut lex: HtmlLexer, bs: [u8]) -> Token {
+    let n: u64 = bs.len()
+    if lex.pos >= n {
+        return .Eof
+    }
+    match lex.mode {
+        .RawText => return scan_raw_body(mut lex, bs, false, false),
+        .RcData => return scan_raw_body(mut lex, bs, true, false),
+        .Script => return scan_raw_body(mut lex, bs, false, true),
+        .PlainText => {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - lex.pos)
+            let p: u64 = lex.pos
+            while p < n {
+                let b: u8 = bs[p]
+                if b == 0u8 {
+                    let _ = buf.push_scalar(0xFFFDu32)
+                    p += 1u64
+                } else if b == 0x0Du8 {
+                    buf.push_byte(0x0Au8)
+                    p += if p + 1u64 < n && bs[p + 1u64] == 0x0Au8 { 2u64 } else { 1u64 }
+                } else {
+                    buf.push_byte(b)
+                    p += 1u64
+                }
+            }
+            lex.pos = n
+            return .Text(buf.into_str_lossy())
+        },
+        .Normal => (),
+    }
+    let p: u64 = lex.pos
+    if bs[p] != 0x3Cu8 || p + 1u64 >= n {
+        return scan_normal_text(mut lex, bs)
+    }
+    let nb: u8 = bs[p + 1u64]
+    if is_ascii_alpha(nb) {
+        let (tok, next_p) = scan_tag(bs, p + 1u64, false)
+        lex.pos = next_p
+        return move tok
+    }
+    if nb == 0x2Fu8 {
+        if p + 2u64 >= n {
+            lex.pos = n
+            return .Text("</")
+        }
+        let nb2: u8 = bs[p + 2u64]
+        if is_ascii_alpha(nb2) {
+            let (tok, next_p) = scan_tag(bs, p + 2u64, true)
+            lex.pos = next_p
+            return move tok
+        }
+        if nb2 == 0x3Eu8 {
+            lex.pos = p + 3u64
+            return lex.next_token(bs)
+        }
+        let (c, next_p) = scan_bogus_comment(bs, p + 2u64)
+        lex.pos = next_p
+        return .Comment(move c)
+    }
+    if nb == 0x21u8 {
+        if p + 3u64 < n && bs[p + 2u64] == 0x2Du8 && bs[p + 3u64] == 0x2Du8 {
+            let (c, next_p) = scan_comment(bs, p + 4u64)
+            lex.pos = next_p
+            return .Comment(move c)
+        }
+        if matches_ascii_ci_at(bs, p + 2u64, "doctype") {
+            let q: u64 = p + 9u64
+            while q < n && bs[q] != 0x3Eu8 {
+                q += 1u64
+            }
+            lex.pos = if q < n { q + 1u64 } else { n }
+            return .Doctype
+        }
+        if lex.in_foreign && matches_ascii_ci_at(bs, p + 2u64, "[cdata[") {
+            let q: u64 = p + 9u64
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            while q < n {
+                if q + 2u64 < n && bs[q] == 0x5Du8 && bs[q + 1u64] == 0x5Du8 && bs[q + 2u64] == 0x3Eu8 {
+                    lex.pos = q + 3u64
+                    return .Text(buf.into_str_lossy())
+                }
+                buf.push_byte(bs[q])
+                q += 1u64
+            }
+            lex.pos = n
+            return .Text(buf.into_str_lossy())
+        }
+        let (c, next_p) = scan_bogus_comment(bs, p + 2u64)
+        lex.pos = next_p
+        return .Comment(move c)
+    }
+    if nb == 0x3Fu8 {
+        let (c, next_p) = scan_bogus_comment(bs, p + 1u64)
+        lex.pos = next_p
+        return .Comment(move c)
+    }
+    scan_normal_text(mut lex, bs)
+}
