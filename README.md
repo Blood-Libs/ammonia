@@ -1,8 +1,18 @@
 # ammonia (Blood)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ammonia@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ammonia/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ammonia/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ammonia@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/ammonia/](https://blood-libs.github.io/ammonia/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.611 ms | 1.891 ms | **Blood 3.09× faster** |
+| WASM32 `Oz` gz | 77.6 KiB | 312.2 KiB | -75% |
+| Native ELF / RSS | 496.3 KiB / 2368 KiB | 1632.6 KiB / 3824 KiB | -70% ELF |
+| LLVM Tests | 20/20 passed (1.10s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood (`v0.0.26`) port of [`ammonia 4.2.8`](https://github.com/rust-ammonia/ammonia) — allowlist-based HTML5 XSS sanitizer with a flat-arena DOM scrubber, HTML5 character reference decoding, URL scheme validation, `srcset`/inline CSS `style` filtering, mXSS namespace guards, and SIMD `u8x32` fast paths.
 
